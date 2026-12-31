@@ -36,7 +36,7 @@ import {
 	markAlertEventReviewed,
 	upsertWatchlistItem,
 } from "../services/marketBoards/researchRegistry";
-import { normalizeBoardSymbol, parseSelectionResolveRequest } from "../services/marketBoards/selectionStore";
+import { MAX_BOARD_CLIENTS as MAX_SSE_CLIENTS, normalizeBoardSymbol, parseSelectionResolveRequest } from "../services/marketBoards/selectionStore";
 import {
 	analyzeBoardPortfolio,
 	computeBoardPortfolioQuant,
@@ -57,6 +57,8 @@ import {
 } from "../services/marketBoards/publicFeeds";
 import type {
 	BoardViewMode,
+	CrossExchangeArbRow,
+	MarketBoardRow,
 	MarketBoardExchange,
 	MarketBoardQuery,
 	DeterministicPortfolioQuantReport,
@@ -66,7 +68,6 @@ import type {
 	WatchAlertOperator,
 } from "../services/marketBoards/types";
 
-const MAX_SSE_CLIENTS = 32;
 const MAX_SNAPSHOT_CLIENTS = 32;
 const MAX_CONCURRENT_AI_ANALYSES = 2;
 const MAX_CONCURRENT_QUANT_PREVIEWS = 4;
@@ -74,6 +75,20 @@ const MAX_ANALYSIS_MS = 90_000;
 const MAX_QUANT_PREVIEW_MS = 45_000;
 const SSE_REVALIDATE_MS = 5 * 60_000;
 const MAX_JSON_BODY_BYTES = 16_384;
+
+// Each stream retains just a digest per visible row. Derived ages change on every
+// tick even when the source timestamps, eligibility, direction and price are identical.
+const rowDigests = new WeakMap<object, string>();
+function rowDigest(row: MarketBoardRow | CrossExchangeArbRow): string {
+	const cached = rowDigests.get(row);
+	if (cached) return cached;
+	const stable = row.curated
+		? { ...row, curated: { ...row.curated, quoteAgeMs: undefined, fundingAgeMs: undefined } }
+		: row;
+	const digest = createHash("sha256").update(JSON.stringify(stable)).digest("base64url");
+	rowDigests.set(row, digest);
+	return digest;
+}
 
 function derivePrincipalKey(c: Context): string {
 	const raw = c.req.header("Authorization") || c.req.header("Cookie") || "anon";
@@ -184,9 +199,11 @@ export function createMarketBoardRoutes(
 	analyzerDeps?: Omit<PortfolioAnalyzerDeps, "db" | "onStage"> & {
 		isConfigReadOnly?: () => boolean;
 		resolvePrincipalKey?: (c: Context) => string;
+		sharedDashboardWorkspace?: boolean;
 	},
 ) {
 	const app = new Hono();
+	const boardDb = analyzerDeps?.boardDb ?? db;
 	const jobs = new Map<string, AnalysisJob>();
 	const previewJobs = new Map<string, QuantPreviewJob>();
 	const principalOf = (c: Context) => analyzerDeps?.resolvePrincipalKey ? analyzerDeps.resolvePrincipalKey(c) : derivePrincipalKey(c);
@@ -281,10 +298,11 @@ export function createMarketBoardRoutes(
 		const denied = authorize(c);
 		if (denied) return denied;
 		try {
-			const presets = await loadBoardPresets(db);
+			const presets = await loadBoardPresets(boardDb);
 			return c.json({
 				success: true,
 				activeExchange: getExchangeType(),
+				sharedDashboardWorkspace: Boolean(analyzerDeps?.sharedDashboardWorkspace),
 				capabilities: getAllExchangeCapabilities(),
 				venueHealth: getVenueHealthSnapshot(),
 				hub: getMarketBoardHubDiagnostics(),
@@ -429,7 +447,9 @@ export function createMarketBoardRoutes(
 			const viewId = createHash("sha256").update(JSON.stringify(query)).digest("hex").slice(0, 12);
 			let epoch = 1;
 			let seq = 0;
-			let prevSerializedByKey = new Map<string, string>();
+			let prevDigestByKey = new Map<string, string>();
+			let prevMatched = -1;
+			let prevNotice: string | undefined;
 			let prevOrder: string[] = [];
 			let finish!: () => void;
 			const done = new Promise<void>((resolve) => {
@@ -481,13 +501,13 @@ export function createMarketBoardRoutes(
 					const removed: string[] = [];
 					for (const item of list) {
 						const k = rowKeyOf(item);
-						const encoded = JSON.stringify(item);
-						nextMap.set(k, encoded);
-						if (prevSerializedByKey.get(k) !== encoded) {
+						const digest = rowDigest(item);
+						nextMap.set(k, digest);
+						if (prevDigestByKey.get(k) !== digest) {
 							upserts.push(item);
 						}
 					}
-					for (const oldKey of prevSerializedByKey.keys()) {
+					for (const oldKey of prevDigestByKey.keys()) {
 						if (!nextMap.has(oldKey)) removed.push(oldKey);
 					}
 					const orderChanged = nextOrder.length !== prevOrder.length || nextOrder.some((k, i) => k !== prevOrder[i]);
@@ -527,13 +547,16 @@ export function createMarketBoardRoutes(
 						return `${envelopePrefix},${baseSerialized.slice(1)}`;
 					};
 
+					const metadataChanged = prevMatched !== snapshot.totalMatched || prevNotice !== snapshot.degradedNotice;
+					prevMatched = snapshot.totalMatched;
+					prevNotice = snapshot.degradedNotice;
+					prevDigestByKey = nextMap;
+					prevOrder = nextOrder;
 					const needFull = seq === 0 || slowMissCount >= 3;
 					if (needFull) {
 						if (slowMissCount >= 3) epoch++;
 						slowMissCount = 0;
 						seq++;
-						prevSerializedByKey = nextMap;
-						prevOrder = nextOrder;
 						await stream.writeSSE({
 							event: "snapshot",
 							data: buildFullPayload(epoch, seq),
@@ -543,7 +566,7 @@ export function createMarketBoardRoutes(
 					}
 
 					// No row or ordering change -> emit lightweight heartbeat (NEVER overwrites row observedAt!)
-					if (upserts.length === 0 && removed.length === 0 && !orderChanged) {
+					if (upserts.length === 0 && removed.length === 0 && !orderChanged && !metadataChanged) {
 						slowMissCount = 0;
 						const venueDegraded = leaseVenues.flatMap((v) => hub.venues[v].degradedReasons);
 						await stream.writeSSE({
@@ -587,8 +610,6 @@ export function createMarketBoardRoutes(
 						degradedNotice: snapshot.degradedNotice,
 						hub,
 					});
-					prevSerializedByKey = nextMap;
-					prevOrder = nextOrder;
 
 					// Only build full payload when upsert ratio suggests delta might exceed full size
 					const likelySmaller = upserts.length * 2 < Math.max(1, list.length);
@@ -646,7 +667,7 @@ export function createMarketBoardRoutes(
 	app.get("/presets", async (c) => {
 		const denied = authorize(c);
 		if (denied) return denied;
-		const presets = await loadBoardPresets(db);
+		const presets = await loadBoardPresets(boardDb);
 		return c.json({ success: true, presets });
 	});
 
@@ -681,6 +702,7 @@ export function createMarketBoardRoutes(
 			if (error instanceof FormulaValidationError) {
 				return c.json({ success: false, code: error.code, message: error.message }, 400);
 			}
+			if (error instanceof BoardBusyError) return c.json({ success: false, message: error.message }, 429);
 			return c.json({ success: false, message: "公式预览失败，请稍后重试" }, 503);
 		}
 	});
@@ -692,7 +714,7 @@ export function createMarketBoardRoutes(
 		if (locked) return locked;
 		try {
 			const body = (await readBoundedJson(c)) as Parameters<typeof saveBoardPreset>[1];
-			const presets = await saveBoardPreset(db, body);
+			const presets = await saveBoardPreset(boardDb, body);
 			return c.json({ success: true, presets });
 		} catch (error) {
 			if (error instanceof PayloadTooLargeError) {
@@ -718,7 +740,7 @@ export function createMarketBoardRoutes(
 		if (locked) return locked;
 		const id = c.req.param("id");
 		try {
-			const presets = await deleteBoardPreset(db, id);
+			const presets = await deleteBoardPreset(boardDb, id);
 			return c.json({ success: true, presets });
 		} catch {
 			return c.json({ success: false, message: "删除失败" }, 500);
@@ -874,14 +896,14 @@ export function createMarketBoardRoutes(
 		const denied = authorize(c);
 		if (denied) return denied;
 		const limit = Number(c.req.query("limit") ?? 15);
-		const reports = await listSavedPortfolioReports(db, Number.isFinite(limit) ? limit : 15);
+		const reports = await listSavedPortfolioReports(boardDb, Number.isFinite(limit) ? limit : 15, principalOf(c));
 		return c.json({ success: true, reports });
 	});
 
 	app.get("/ai-reports/:id", async (c) => {
 		const denied = authorize(c);
 		if (denied) return denied;
-		const report = await getSavedPortfolioReport(db, c.req.param("id"));
+		const report = await getSavedPortfolioReport(boardDb, c.req.param("id"), principalOf(c));
 		if (!report) return c.json({ success: false, message: "未找到该分析报告" }, 404);
 		return c.json({ success: true, report });
 	});
@@ -891,7 +913,8 @@ export function createMarketBoardRoutes(
 		if (denied) return denied;
 		const locked = checkConfigWritable(c);
 		if (locked) return locked;
-		const deleted = await deleteSavedPortfolioReport(db, c.req.param("id"));
+		const deleted = await deleteSavedPortfolioReport(boardDb, c.req.param("id"), principalOf(c));
+		if (!deleted) return c.json({ success: false, message: "未找到该分析报告" }, 404);
 		return c.json({ success: true, deleted });
 	});
 
@@ -936,8 +959,8 @@ export function createMarketBoardRoutes(
 		const principalKey = principalOf(c);
 		try {
 			const [items, events] = await Promise.all([
-				listWatchlistItems(db, principalKey),
-				listWatchAlertEvents(db, principalKey, 30),
+				listWatchlistItems(boardDb, principalKey),
+				listWatchAlertEvents(boardDb, principalKey, 30),
 			]);
 			c.header("Cache-Control", "no-store");
 			return c.json({ success: true, items, events });
@@ -984,7 +1007,7 @@ export function createMarketBoardRoutes(
 		}
 		const principalKey = principalOf(c);
 		try {
-			const item = await upsertWatchlistItem(db, principalKey, {
+			const item = await upsertWatchlistItem(boardDb, principalKey, {
 				candidateKey,
 				symbol,
 				scope,
@@ -997,7 +1020,7 @@ export function createMarketBoardRoutes(
 				enabled: body.enabled !== false,
 				notes: typeof body.notes === "string" ? body.notes : "",
 			});
-			const items = await listWatchlistItems(db, principalKey);
+			const items = await listWatchlistItems(boardDb, principalKey);
 			return c.json({ success: true, item, items });
 		} catch (err) {
 			return c.json({ success: false, message: err instanceof Error ? err.message : "保存关注项失败" }, 400);
@@ -1010,9 +1033,9 @@ export function createMarketBoardRoutes(
 		const locked = checkConfigWritable(c);
 		if (locked) return locked;
 		const principalKey = principalOf(c);
-		const deleted = await deleteWatchlistItem(db, principalKey, c.req.param("id"));
+		const deleted = await deleteWatchlistItem(boardDb, principalKey, c.req.param("id"));
 		if (!deleted) return c.json({ success: false, message: "未找到该关注项" }, 404);
-		const items = await listWatchlistItems(db, principalKey);
+		const items = await listWatchlistItems(boardDb, principalKey);
 		return c.json({ success: true, items });
 	});
 
@@ -1025,9 +1048,9 @@ export function createMarketBoardRoutes(
 		if (locked) return locked;
 		const principalKey = principalOf(c);
 		try {
-			const current = await listWatchlistItems(db, principalKey);
+			const current = await listWatchlistItems(boardDb, principalKey);
 			if (!current.some((w) => w.enabled && w.condition)) {
-				const events = await listWatchAlertEvents(db, principalKey, 30);
+				const events = await listWatchAlertEvents(boardDb, principalKey, 30);
 				return c.json({ success: true, items: current, newlyTriggered: [], events });
 			}
 			const needsCross = current.some((w) => w.enabled && w.condition && w.scope === "cross");
@@ -1045,7 +1068,7 @@ export function createMarketBoardRoutes(
 			);
 			const evalNow = Date.now();
 
-			const evalResult = await evaluatePrincipalWatchlist(db, principalKey, (item) => {
+			const evalResult = await evaluatePrincipalWatchlist(boardDb, principalKey, (item) => {
 				if (!item.condition) return { value: null, observedAt: null, invalidReason: "未配置提醒条件" };
 				if (item.scope === "cross") {
 					if (!allVenues || !item.longExchange || !item.shortExchange || item.longExchange === item.shortExchange) {
@@ -1069,7 +1092,7 @@ export function createMarketBoardRoutes(
 				if (!match) return { value: null, observedAt: null, invalidReason: "当前交易所未找到该标的" };
 				return extractWatchMetricFromRow(item.condition.metric, match);
 			}, evalNow);
-			const events = await listWatchAlertEvents(db, principalKey, 30);
+			const events = await listWatchAlertEvents(boardDb, principalKey, 30);
 			c.header("Cache-Control", "no-store");
 			return c.json({
 				success: true,
@@ -1097,8 +1120,8 @@ export function createMarketBoardRoutes(
 			if (err instanceof PayloadTooLargeError) return c.json({ success: false, message: "请求体过大" }, 413);
 		}
 		const principalKey = principalOf(c);
-		const ok = await markAlertEventReviewed(db, principalKey, c.req.param("id"), note);
-		const events = await listWatchAlertEvents(db, principalKey, 30);
+		const ok = await markAlertEventReviewed(boardDb, principalKey, c.req.param("id"), note);
+		const events = await listWatchAlertEvents(boardDb, principalKey, 30);
 		return c.json({ success: ok, events });
 	});
 

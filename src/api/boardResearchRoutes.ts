@@ -11,6 +11,7 @@ import {
 	normalizeBoardScope,
 	resolveBoardSelections,
 } from "../services/marketBoards/boardEngine";
+import { MAX_FUNDING_AGE_MS } from "../services/marketBoards/crossPairs";
 import { CURATED_RULE_VERSION } from "../services/marketBoards/curatedEngine";
 import { getSavedPortfolioReport } from "../services/marketBoards/portfolioAnalyzer";
 import { fetchAllVenuesBoardSnapshots, fetchVenueBoardSnapshot } from "../services/marketBoards/publicFeeds";
@@ -35,8 +36,38 @@ import type {
 	BoardResearchRunType,
 	BoardViewMode,
 	MarketBoardExchange,
+	MarketBoardRow,
 	PortfolioAiAnalysisMode,
 } from "../services/marketBoards/types";
+
+// Freeze executable prices, timestamps and schedules from the same live sample.
+function entryQuotes(single?: MarketBoardRow, long?: MarketBoardRow, short?: MarketBoardRow) {
+	const now = Date.now();
+	const next = (r: MarketBoardRow) => {
+		const age = now - (r.fundingAt ?? r.observedAt);
+		return age >= -5_000 && age <= MAX_FUNDING_AGE_MS ? r.nextFundingTimeMs : null;
+	};
+	if (single) {
+		return {
+			observedAt: Math.min(single.observedAt, single.bookAt ?? single.observedAt),
+			latestQuoteAt: Math.max(single.observedAt, single.bookAt ?? single.observedAt),
+			price: single.price, bid: single.bid, ask: single.ask, fundingRate: single.fundingRate,
+			fundingIntervalHours: single.fundingIntervalHours, nextFundingTimeMs: next(single),
+		};
+	}
+	const pair = long && short ? evaluateDirectedPair(long, short, true, now, {}) : null;
+	if (!long || !short || !pair) return { observedAt: null, price: null };
+	return {
+		observedAt: pair.observedAt,
+		latestQuoteAt: Math.max(long.observedAt, short.observedAt, long.bookAt ?? 0, short.bookAt ?? 0),
+		price: long.price, longAsk: long.ask, shortBid: short.bid,
+		longFundingRate: long.fundingRate, shortFundingRate: short.fundingRate,
+		longIntervalHours: long.fundingIntervalHours, shortIntervalHours: short.fundingIntervalHours,
+		longNextFundingTimeMs: next(long), shortNextFundingTimeMs: next(short),
+		entryPriceSpreadBps: pair.entryPriceSpreadBps,
+		annualizedSpreadPct: pair.annualizedSpreadPct,
+	};
+}
 
 const MAX_RESEARCH_BODY_BYTES = 16_384;
 const ALLOWED_MANIFEST_KEYS = new Set([
@@ -124,6 +155,7 @@ async function readBoundedJson(c: Context, maxBytes = MAX_RESEARCH_BODY_BYTES): 
 }
 
 export interface BoardResearchRoutesOptions {
+	tradingDb?: Pick<Client, "execute">;
 	activeExchange?: MarketBoardExchange;
 	isConfigReadOnly?: () => boolean;
 	resolvePrincipalKey?: (c: Context) => string;
@@ -248,12 +280,9 @@ export function createBoardResearchRoutes(
 
 		// 1. Optional source: saved portfolio AI report (must belong to same principal & never storageFailed)
 		if (typeof body.reportId === "string" && body.reportId.trim()) {
-			const saved = await getSavedPortfolioReport(db, body.reportId.trim());
+			const saved = await getSavedPortfolioReport(db, body.reportId.trim(), principalKey);
 			if (!saved || saved.storageFailed) {
 				return c.json({ success: false, message: "所引用的研报不存在或落盘失败，无法登记清单" }, 422);
-			}
-			if (saved.principalKey && saved.principalKey !== principalKey) {
-				return c.json({ success: false, message: "无权引用其他主体的研报" }, 403);
 			}
 			scope = saved.scope;
 			assetClass = saved.quant.features[0]?.assetClass ?? assetClass;
@@ -292,21 +321,7 @@ export function createBoardResearchRoutes(
 					shortExchange: f.crossArbSummary?.shortExchange ?? null,
 					role: alloc?.role ?? null,
 					weightPct: alloc ? alloc.suggestedWeightPct : f.volatilityParityWeightPct,
-					observedAt: f.observedAt,
-					price: f.price,
-					bid: fRow?.bid ?? null,
-					ask: fRow?.ask ?? null,
-					longAsk: lRow?.ask ?? null,
-					shortBid: sRow?.bid ?? null,
-					fundingRate: fRow?.fundingRate ?? f.fundingRate ?? null,
-					longFundingRate: lRow?.fundingRate ?? null,
-					shortFundingRate: sRow?.fundingRate ?? null,
-					longIntervalHours: lRow?.fundingIntervalHours ?? null,
-					shortIntervalHours: sRow?.fundingIntervalHours ?? null,
-					longNextFundingTimeMs: lRow?.nextFundingTimeMs ?? null,
-					shortNextFundingTimeMs: sRow?.nextFundingTimeMs ?? null,
-					entryPriceSpreadBps: f.crossArbSummary?.entryPriceSpreadBps ?? null,
-					annualizedSpreadPct: f.crossArbSummary?.annualizedSpreadPct ?? null,
+					...entryQuotes(fRow, lRow, sRow),
 				});
 			}
 			if (saved.quant.quantCoverage?.missingSymbols?.length) {
@@ -353,21 +368,7 @@ export function createBoardResearchRoutes(
 					exchange: src?.exchange ?? null,
 					longExchange: src?.longExchange ?? null,
 					shortExchange: src?.shortExchange ?? null,
-					observedAt: src?.observedAt ?? now,
-					price: src?.price ?? null,
-					bid: fRow?.bid ?? null,
-					ask: fRow?.ask ?? null,
-					longAsk: lRow?.ask ?? null,
-					shortBid: sRow?.bid ?? null,
-					fundingRate: fRow?.fundingRate ?? null,
-					longFundingRate: lRow?.fundingRate ?? null,
-					shortFundingRate: sRow?.fundingRate ?? null,
-					longIntervalHours: lRow?.fundingIntervalHours ?? null,
-					shortIntervalHours: sRow?.fundingIntervalHours ?? null,
-					longNextFundingTimeMs: lRow?.nextFundingTimeMs ?? null,
-					shortNextFundingTimeMs: sRow?.nextFundingTimeMs ?? null,
-					entryPriceSpreadBps: src?.entryPriceSpreadBps ?? null,
-					annualizedSpreadPct: src?.annualizedSpreadPct ?? null,
+					...entryQuotes(fRow, lRow, sRow),
 				});
 			}
 		} else if (Array.isArray(body.candidates) && body.candidates.length > 0) {
@@ -390,7 +391,6 @@ export function createBoardResearchRoutes(
 					if (!lRow || !sRow) {
 						return c.json({ success: false, message: `实时行情中未找到跨所双腿合约: ${sym}` }, 422);
 					}
-					const pair = evaluateDirectedPair(lRow, sRow, board === "cross_spread", now, {});
 					candidates.push({
 						symbol: sym,
 						candidateKey: `cross:${sym}:${longEx}->${shortEx}:${board}`,
@@ -400,18 +400,7 @@ export function createBoardResearchRoutes(
 						assetClass: "crypto_perp",
 						longExchange: longEx,
 						shortExchange: shortEx,
-						observedAt: Math.min(lRow.observedAt, sRow.observedAt),
-						price: lRow.price,
-						longAsk: lRow.ask,
-						shortBid: sRow.bid,
-						longFundingRate: lRow.fundingRate,
-						shortFundingRate: sRow.fundingRate,
-						longIntervalHours: lRow.fundingIntervalHours,
-						shortIntervalHours: sRow.fundingIntervalHours,
-						longNextFundingTimeMs: lRow.nextFundingTimeMs,
-						shortNextFundingTimeMs: sRow.nextFundingTimeMs,
-						entryPriceSpreadBps: pair?.entryPriceSpreadBps ?? null,
-						annualizedSpreadPct: pair?.annualizedSpreadPct ?? null,
+						...entryQuotes(undefined, lRow, sRow),
 					});
 				} else {
 					const rows = assetClass === "us_equity" ? (singleSnap?.equities ?? []) : (singleSnap?.rows ?? []);
@@ -427,11 +416,7 @@ export function createBoardResearchRoutes(
 						board,
 						assetClass,
 						exchange: scope,
-						observedAt: found.observedAt,
-						price: found.price,
-						bid: found.bid,
-						ask: found.ask,
-						fundingRate: found.fundingRate,
+						...entryQuotes(found),
 					});
 				}
 			}
@@ -446,8 +431,8 @@ export function createBoardResearchRoutes(
 		let curatedTopSymbols: string[] = [];
 		try {
 			const [rawSnap, curatedSnap] = await Promise.all([
-				getMarketBoardSnapshot({ scope, board, viewMode: "raw", limit: 10 }, { db, activeExchange }),
-				getMarketBoardSnapshot({ scope, board, viewMode: "curated", limit: 10 }, { db, activeExchange }),
+				getMarketBoardSnapshot({ scope, board, viewMode: "raw", limit: 10 }, { db: options.tradingDb ?? db, activeExchange }),
+				getMarketBoardSnapshot({ scope, board, viewMode: "curated", limit: 10 }, { db: options.tradingDb ?? db, activeExchange }),
 			]);
 			rawTopSymbols = (rawSnap.scope === "cross" ? rawSnap.crossRows : rawSnap.rows).map((r) => r.symbol);
 			curatedTopSymbols = (curatedSnap.scope === "cross" ? curatedSnap.crossRows : curatedSnap.rows).map((r) => r.symbol);
@@ -480,7 +465,7 @@ export function createBoardResearchRoutes(
 				modelVersion,
 				reportId,
 				selectedAt,
-				dataAvailableAt: now,
+				dataAvailableAt: Date.now(),
 				quantReadyAt,
 				aiReadyAt,
 				firstTradableAt: null,
@@ -583,7 +568,7 @@ export function createBoardResearchRoutes(
 					excludeStablecoins: true,
 					limit: 15,
 				},
-				{ db, activeExchange },
+				{ db: options.tradingDb ?? db, activeExchange },
 			);
 			const now = Date.now();
 			const topCandidates = snapshot.scope === "cross"

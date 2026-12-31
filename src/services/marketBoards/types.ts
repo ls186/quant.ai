@@ -87,6 +87,8 @@ export interface CuratedMeta {
 	quoteAgeMs: number;
 	fundingAgeMs?: number | null;
 	nextWindowFundingBps?: number | null;
+	/** Sensitivity only. Assumes the current forecast repeats for the entire window. */
+	continuationFundingBps?: number | null;
 	nextWindowConvergenceNetBps?: number | null;
 	nextWindowFlatNetBps?: number | null;
 	nextWindowWidenNetBps?: number | null;
@@ -273,6 +275,9 @@ export interface MarketBoardRow {
 
 export interface CrossVenueLegQuote {
 	exchange: MarketBoardExchange;
+	observedAt?: number;
+	bookAt?: number;
+	fundingAt?: number;
 	price: number;
 	bid: number | null;
 	ask: number | null;
@@ -327,6 +332,8 @@ export interface CrossExchangeArbRow {
 }
 
 export interface VenueFeedHealth {
+	/** Safe, localized by the UI. Never forward transport error messages. */
+	issue?: "local_quota" | "spare_wait" | "upstream_limit" | "expired_quotes" | "unavailable";
 	exchange: MarketBoardExchange;
 	ok: boolean;
 	stale: boolean;
@@ -469,6 +476,8 @@ export interface QuantSymbolFeaturePack {
 	rsi4h: number | null;
 	rangePos10d: number | null;
 	atr14hPct: number | null;
+	/** Hourly sample deviation of half the long-minus-short log return, in percent. */
+	pairVolatility72hPct?: number | null;
 	volatilityParityWeightPct: number;
 	vpPosition: string | null;
 	flowBias: string | null;
@@ -668,6 +677,10 @@ export interface BoardResearchManifestCandidate {
 	role?: string | null;
 	weightPct?: number | null;
 	observedAt: number | null;
+	/** Newest entry quote timestamp. observedAt is the oldest across price and executable sides. */
+	latestQuoteAt?: number | null;
+	nextFundingTimeMs?: number | null;
+	fundingIntervalHours?: number | null;
 	price?: number | null;
 	bid?: number | null;
 	ask?: number | null;

@@ -17,10 +17,7 @@ import { startTokenizedStockContractLoop, stopTokenizedStockContractLoop } from 
 import { restartTokenizedStockContextScheduler, stopTokenizedStockContextScheduler, getTokenizedStockContextSchedulerStatus } from "../scheduler/tokenizedStockContextScheduler";
 import { canReloadAdvancedKey, readAdvancedSettings, saveAdvancedSettings, reloadAdvancedSettings, syncRuntimeBackedAdvancedSettings, AdvancedSettingsConflict } from "../services/advancedSettingsService";
 import { createQuantHoldingRoutes } from "./quantHoldingRoutes";
-import { createMarketBoardRoutes } from "./marketBoardRoutes";
-import { createBoardResearchRoutes } from "./boardResearchRoutes";
-import { createArbPaperRoutes } from "./arbPaperRoutes";
-import { createArbProxyRoutes } from "./arbProxyRoutes";
+import { registerBoardWorkspaceRoutes } from "./boardWorkspace";
 import { unifiedLabMutex } from "../services/labMutex";
 import { getAuthTokenTtlMs } from "../config/auth";
 import { DASHBOARD_SETTINGS, validateDashboardSettings } from "../config/dashboardSettings";
@@ -13438,32 +13435,15 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 		const auth = requireDashboardAuth(c);
 		return auth.ok ? undefined : auth.response;
 	}));
-	const resolveStableBoardPrincipal = () => "dashboard-admin";
-	app.route('/api/market-boards', createMarketBoardRoutes(dbClient, c => {
-		const auth = requireDashboardAuth(c);
-		return auth.ok ? undefined : auth.response;
-	}, { resolvePrincipalKey: resolveStableBoardPrincipal }));
-	app.route('/api/board-research', createBoardResearchRoutes(dbClient, c => {
-		const auth = requireDashboardAuth(c);
-		return auth.ok ? undefined : auth.response;
-	}, {
-		resolvePrincipalKey: resolveStableBoardPrincipal,
-		runDeps: {
-			extraBusy: isAnyHeavyLabBusy,
+	registerBoardWorkspaceRoutes(app, {
+		tradingDb: dbClient,
+		authorize(c) {
+			const auth = requireDashboardAuth(c);
+			return auth.ok ? undefined : auth.response;
 		},
-	}));
-	app.route('/api/arb-paper', createArbPaperRoutes(c => {
-		const auth = requireDashboardAuth(c);
-		return auth.ok ? undefined : auth.response;
-	}, {
-		resolvePrincipalKey: resolveStableBoardPrincipal,
-	}));
-	app.route('/api/arb', createArbProxyRoutes(c => {
-		const auth = requireDashboardAuth(c);
-		return auth.ok ? undefined : auth.response;
-	}, {
-		resolveActor: resolveStableBoardPrincipal,
-	}));
+		sessionOf: c => getBearerToken(c) ?? (isReadRequest(c) ? getCookie(c, dashboardReadCookie) : undefined),
+		extraBusy: isAnyHeavyLabBusy,
+	});
 
 	app.get("/api/backtest/intelligent", async (c) => {
 		try {

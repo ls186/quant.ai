@@ -185,6 +185,10 @@ export async function refreshBinanceTopOiSamples(
 	lastOiDegradedReason = null;
 	let sampledThisRound = 0;
 	for (let step = 0; step < pool.length && sampledThisRound < BINANCE_OI_MAX_PER_TICK; step++) {
+		if (requireLease && !marketBoardRealtimeHub.hasActiveLease("binance")) {
+			lastOiDegradedReason = "no_active_lease";
+			break;
+		}
 		const idx = (binanceOiCursor + step) % pool.length;
 		const item = pool[idx];
 		const existing = binanceOiSamples.get(item.symbol);

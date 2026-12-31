@@ -325,6 +325,8 @@ export interface TransportOrderQueryResult {
 }
 
 export interface TransportAccountStateSnapshot {
+	/** Legacy snapshots without an account identifier are insufficient for final settlement. */
+	accountKey?: string;
 	exchange: ArbVenue;
 	network: ArbNetworkKind;
 	observedAt: number;
@@ -351,6 +353,34 @@ export interface TransportAccountStateSnapshot {
 	};
 }
 
+export interface TransportHistoryRequest {
+	exchange: ArbVenue;
+	network: ArbNetworkKind;
+	accountKey: string;
+	contractId: string;
+	sinceMs: number;
+	throughMs: number;
+}
+
+/** Inclusive window actually covered by the isolated adapter after exhausting pagination.
+ * A raw array is provisional and can never be used as proof of complete coverage. */
+export interface TransportHistory<T> extends TransportHistoryRequest {
+	records: T[];
+	complete: boolean;
+}
+
+export interface TransportFill {
+	exchangeFillId: string;
+	exchangeOrderId: string;
+	clientOrderId?: string;
+	contractId?: string;
+	side: "BUY" | "SELL";
+	fillBaseQty: string;
+	fillPrice: string;
+	feeUsdt: number;
+	fillTimeMs: number;
+}
+
 export interface TransportFundingBill {
 	externalBillId: string;
 	contractId: string;
@@ -365,6 +395,7 @@ export interface TransportFundingBill {
 export interface ArbVenueTransport {
 	submitOrder(payload: VenueProtocolPayload, ctx: { network: ArbNetworkKind; accountKey: string }): Promise<TransportOrderSubmitResult>;
 	queryOrder(params: {
+		signal?: AbortSignal;
 		exchange: ArbVenue;
 		network: ArbNetworkKind;
 		accountKey: string;
@@ -385,27 +416,6 @@ export interface ArbVenueTransport {
 		network: ArbNetworkKind;
 		accountKey: string;
 	}): Promise<TransportAccountStateSnapshot>;
-	fetchFills?(params: {
-		exchange: ArbVenue;
-		network: ArbNetworkKind;
-		accountKey: string;
-		contractId: string;
-		sinceMs: number;
-	}): Promise<Array<{
-		exchangeFillId: string;
-		exchangeOrderId: string;
-		clientOrderId?: string;
-		side: "BUY" | "SELL";
-		fillBaseQty: string;
-		fillPrice: string;
-		feeUsdt: number;
-		fillTimeMs: number;
-	}>>;
-	fetchFundingBills?(params: {
-		exchange: ArbVenue;
-		network: ArbNetworkKind;
-		accountKey: string;
-		contractId: string;
-		sinceMs: number;
-	}): Promise<TransportFundingBill[]>;
+	fetchFills?(params: TransportHistoryRequest): Promise<TransportFill[] | (TransportHistory<TransportFill> & { feesComplete: boolean })>;
+	fetchFundingBills?(params: TransportHistoryRequest): Promise<TransportFundingBill[] | (TransportHistory<TransportFundingBill> & { settlementsFinal: boolean })>;
 }

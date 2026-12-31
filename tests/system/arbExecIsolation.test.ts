@@ -26,92 +26,21 @@ import { createArbExecServerApp } from "../../src/arbExec/server";
 import { IpcHmacVerifier, signIpcRequest, StepUpAuthService } from "../../src/arbExec/stepUpAuth";
 import {
 	ARB_CONFIRM_PHRASES,
-	type ArbAccountProofInput,
 	type ArbPrivateStreamEvent,
 	defaultRiskLimitsForMode,
 } from "../../src/arbExec/types";
 import {
 	ArbEgressBudgetSlicer,
 	type ArbVenueTransport,
+	type TransportFill,
+	type TransportFundingBill,
 	buildVenueIocOrderPayload,
 	type TransportOrderQueryResult,
 	type TransportOrderSubmitResult,
 	type VenueProtocolPayload,
 } from "../../src/arbExec/venueAdapters";
-import type { SizingAlignInput, VenueContractSpec } from "../../src/services/arbPaper/sizingAligner";
+import { makeSizingInput, makeValidTestnetProof, mockSizingReader, planRequest } from "./helpers/arbSizing";
 
-function makeSpec(overrides: Partial<VenueContractSpec> = {}): VenueContractSpec {
-	return {
-		exchange: "binance",
-		baseAsset: "SOL",
-		quoteAsset: "USDT",
-		linear: true,
-		contractId: "SOLUSDT",
-		nativeUnit: "base",
-		contractSize: "1",
-		underlyingScale: "1",
-		qtyStep: "1",
-		minQty: "1",
-		maxQty: "10000",
-		minNotionalUsdt: "5",
-		priceTick: "0.01",
-		ruleVersion: "r1",
-		status: "TRADING",
-		takerFeeBps: 5,
-		maintenanceMarginRate: 0.005,
-		maxLeverage: 20,
-		riskTierLimitUsdt: 100_000,
-		availableBalanceUsdt: 5_000,
-		unsettledFundingUsdt: 0,
-		leverage: 5,
-		...overrides,
-	};
-}
-
-function makeSizingInput(nowMs: number, targetNotional = "200"): SizingAlignInput {
-	return {
-		economicSymbol: "SOL",
-		longSpec: makeSpec({ exchange: "binance", contractId: "SOLUSDT", qtyStep: "1", minQty: "1" }),
-		shortSpec: makeSpec({ exchange: "okx", contractId: "SOL-USDT-SWAP", nativeUnit: "contract", contractSize: "1", qtyStep: "1", minQty: "1" }),
-		longAsks: [{ price: "100", qty: "500", qtyUnit: "base" }],
-		shortBids: [{ price: "100.1", qty: "500", qtyUnit: "base" }],
-		targetNotionalUsdt: targetNotional,
-		slippageBps: 20,
-		observedAt: nowMs,
-	};
-}
-
-function makeValidTestnetProof(exchange: "binance" | "okx" | "gate", nowMs: number, overrides: Partial<ArbAccountProofInput> = {}): ArbAccountProofInput {
-	const endpoints = {
-		binance: "https://demo-fapi.binance.com",
-		okx: "https://www.okx.com",
-		gate: "https://fx-api-testnet.gateio.ws",
-	};
-	return {
-		exchange,
-		network: "testnet",
-		accountAlias: `${exchange}-arb-test`,
-		keyFingerprint: `fp_${exchange}_isolated_abcdef123456`,
-		tradingUid: `uid_${exchange}_sub_99`,
-		mainUid: `uid_${exchange}_main_01`,
-		marginDomain: `margin_${exchange}_sub_99`,
-		endpointUrl: endpoints[exchange],
-		isSimulatedHeader: exchange === "okx",
-		permissions: {
-			futuresTrade: true,
-			readOnly: false,
-			enableWithdrawals: false,
-			enableInternalTransfer: false,
-		},
-		positionMode: "hedge",
-		marginMode: "cross",
-		sharesCollateralWithMain: false,
-		proofSource: "testnet_endpoint_check",
-		credentialGeneration: 1,
-		verifiedAt: nowMs,
-		...overrides,
-	};
-}
 
 async function testDefaultsProtocolsEgressAndRiskNormalization() {
 	// 1. Default mode caps: off & live start at 0!
@@ -589,6 +518,37 @@ async function testDbSingleWriterImmutabilityStepUpAndIpc() {
 	assert.equal(tamperCheck.ok, false);
 }
 
+/** Independent simulated venue records. Include the exchange-side fills behind ADL and lost acknowledgements. */
+function captureStatements(transport: ArbVenueTransport) {
+	const fills: Array<TransportFill & { exchange: VenueProtocolPayload["exchange"] }> = [];
+	const submit = transport.submitOrder;
+	transport.submitOrder = async (p, ctx) => {
+		const result = await submit(p, ctx);
+		if (result.kind === "ACKED_OR_FILLED") {
+			for (const fill of result.fills ?? []) fills.push({
+				...fill, exchange: p.exchange, exchangeOrderId: result.exchangeOrderId, clientOrderId: p.clientOrderId, side: p.side,
+			});
+		}
+		return result;
+	};
+	const snapshot = transport.fetchAccountSnapshot;
+	transport.fetchAccountSnapshot = async req => ({ ...await snapshot(req), accountKey: req.accountKey });
+	return (adlOrder: string, qty: string, time: number, extras: typeof fills = [], bills: TransportFundingBill[] = []) => {
+		const { fetchFills, fetchFundingBills } = transport;
+		fills.push(...extras, {
+			exchange: "okx", exchangeOrderId: adlOrder, exchangeFillId: `${adlOrder}_fill`,
+			side: "BUY", fillBaseQty: qty, fillPrice: "100", feeUsdt: 0, fillTimeMs: time,
+		});
+		transport.fetchFills = async req => ({
+			...req, complete: true, feesComplete: true, records: fills.filter(f => f.exchange === req.exchange),
+		});
+		transport.fetchFundingBills = async req => ({
+			...req, complete: true, settlementsFinal: true, records: bills.filter(b => b.contractId === req.contractId),
+		});
+		return () => { transport.fetchFills = fetchFills; transport.fetchFundingBills = fetchFundingBills; };
+	};
+}
+
 async function testFaultInjectionMatrixAndEndToEndProxy() {
 	let clock = Date.now();
 	const dbHandle = await openIsolatedArbDb({ environment: "testnet", filePath: ":memory:", nowMs: () => clock });
@@ -649,10 +609,12 @@ async function testFaultInjectionMatrixAndEndToEndProxy() {
 			return mockFundingBills;
 		},
 	};
+	const statements = captureStatements(transport);
 
 	const engine = new ArbExecutionEngine({
 		db: dbHandle,
 		mode: "testnet",
+		serverSizingReader: mockSizingReader(() => clock, makeSizingInput),
 		transport,
 		stepUpAuth: stepUp,
 		streamPool,
@@ -682,7 +644,7 @@ async function testFaultInjectionMatrixAndEndToEndProxy() {
 	streamPool.markConnected(bnBind.record.identityKey, true);
 	streamPool.markConnected(okxBind.record.identityKey, true);
 	await assert.rejects(
-		() => engine.createExecutionPlan({ operatorId: "admin", sizingInput: makeSizingInput(clock) }),
+		() => engine.createExecutionPlan({ operatorId: "admin", request: planRequest() }),
 		/私有流未就绪/,
 	);
 	streamPool.confirmRestReconciled(bnBind.record.identityKey);
@@ -690,12 +652,12 @@ async function testFaultInjectionMatrixAndEndToEndProxy() {
 
 	// Reject M2.2a paper_only plan explicitly!
 	await assert.rejects(
-		() => engine.createExecutionPlan({ operatorId: "admin", planOrigin: "paper_only", sizingInput: makeSizingInput(clock) }),
+		() => engine.createExecutionPlan({ operatorId: "admin", planOrigin: "paper_only", request: planRequest() }),
 		/纸面套利计划禁止提交/,
 	);
 
 	// === FAULT 1: HTTP 503 unknown outcome -> NOT_FOUND != REJECTED -> late fill via private WS -> HEDGED_ACTIVE ===
-	const plan1 = await engine.createExecutionPlan({ operatorId: "admin", sizingInput: makeSizingInput(clock, "200") });
+	const plan1 = await engine.createExecutionPlan({ operatorId: "admin", request: planRequest() });
 	nextSubmitBehavior = (p) => {
 		if (p.exchange === "okx") {
 			return { kind: "UNKNOWN_OUTCOME", reason: "http_503", errorCode: "503" };
@@ -821,7 +783,7 @@ async function testFaultInjectionMatrixAndEndToEndProxy() {
 	});
 	assert.equal(halted.halted, true);
 	await assert.rejects(
-		() => engine.createExecutionPlan({ operatorId: "admin", sizingInput: makeSizingInput(clock) }),
+		() => engine.createExecutionPlan({ operatorId: "admin", request: planRequest() }),
 		/熔断冻结态/,
 	);
 
@@ -903,6 +865,11 @@ async function testFaultInjectionMatrixAndEndToEndProxy() {
 	assert.equal(closeRes.positionStatus, "FLAT_PENDING_ACCOUNTING", "Flat position must wait for accounting reconciliation before closing!");
 
 	mockFundingBills = [{ externalBillId: "bill_9007199254740998", contractId: "SOL-USDT-SWAP", amountUsdt: 0.42, fundingTimeMs: clock + 3100 }];
+	statements("ws_adl_2", "1", clock + 1000, [{
+		exchange: "okx", side: "SELL", exchangeOrderId: "okx_ord_9007199254740999",
+		exchangeFillId: "okx_fill_9007199254740999", fillPrice: "100.1", fillBaseQty: "2", feeUsdt: 0.1, fillTimeMs: clock + 500,
+	}], mockFundingBills);
+	clock += 3200;
 	const finalized = await engine.reconcilePosition(openRes.positionId, { finalizeAccountingIfClean: true });
 	assert.equal(finalized.positionStatus, "CLOSED_RECONCILED");
 	assert.equal(finalized.accountingStatus, "RECONCILED");
@@ -935,7 +902,7 @@ async function testFaultInjectionMatrixAndEndToEndProxy() {
 	assert.equal(lifted.halted, false);
 
 	// === FAULT 4: Crash right after SEND_STARTED WAL -> recoverOnStartup queries without duplicating order ===
-	const plan2 = await engine.createExecutionPlan({ operatorId: "admin", sizingInput: makeSizingInput(clock, "200") });
+	const plan2 = await engine.createExecutionPlan({ operatorId: "admin", request: planRequest() });
 	engine.setFaultHooks({ crashAfterSendStartedLeg: "long" });
 	const beforeCrashSends = submittedPayloads.length;
 	await assert.rejects(
@@ -1005,7 +972,8 @@ async function testAuditAdversarialRemediations() {
 	const dbHandle = await openIsolatedArbDb({ environment: "testnet", filePath: ":memory:", nowMs: () => clock });
 	const stepUp = new StepUpAuthService({ adminPassword: "ArbSuperSecret2026!", nowMs: () => clock });
 	const streamPool = new ArbPrivateStreamPool(() => clock);
-	const egressBudget = new ArbEgressBudgetSlicer({ binanceWeightPerMin: 20, okxUnitsPerMin: 20, gateUnitsPerMin: 20 });
+	let budgetClock = clock;
+	const egressBudget = new ArbEgressBudgetSlicer({ binanceWeightPerMin: 20, okxUnitsPerMin: 20, gateUnitsPerMin: 20, nowMs: () => budgetClock });
 	let mockDailyLoss = 0;
 	let mockSnapshotPositions: Array<{ contractId: string; positionSide: "LONG" | "SHORT"; baseQty: string }> = [];
 	let mockSnapshotOpenOrders: string[] = [];
@@ -1067,6 +1035,7 @@ async function testAuditAdversarialRemediations() {
 	const engine = new ArbExecutionEngine({
 		db: dbHandle,
 		mode: "testnet",
+		serverSizingReader: mockSizingReader(() => clock, makeSizingInput),
 		transport,
 		stepUpAuth: stepUp,
 		streamPool,
@@ -1079,6 +1048,8 @@ async function testAuditAdversarialRemediations() {
 
 	const tok = (action: Parameters<typeof stepUp.issueStepUpToken>[0]["action"], targetScope: string) =>
 		stepUp.issueStepUpToken({ password: "ArbSuperSecret2026!", operatorId: "admin", action, targetScope }).token;
+
+	const statements = captureStatements(transport);
 
 	// Save Binance (gen=2) & OKX (gen=1) bindings; test P2-3 monotonic generation no rollback
 	const bnBind = await engine.saveAccountBinding({
@@ -1116,7 +1087,22 @@ async function testAuditAdversarialRemediations() {
 	streamPool.confirmRestReconciled(okxBind.record.identityKey);
 
 	// P0-1: Server quote drift > protective limit rejects submitOpenPosition (409 repreview_required)
-	const planDrift = await engine.createExecutionPlan({ operatorId: "admin", sizingInput: makeSizingInput(clock, "200") });
+	const forged = makeSizingInput(clock, "210");
+	forged.shortSpec.contractSize = "0.1";
+	const noReader = new ArbExecutionEngine({ db: dbHandle, mode: "testnet", transport, stepUpAuth: stepUp, streamPool, nowMs: () => clock });
+	await assert.rejects(
+		// @ts-expect-error A retired client payload must be rejected at runtime too.
+		() => noReader.createExecutionPlan({ operatorId: "admin", sizingInput: forged }),
+		(err: unknown) => err instanceof ArbExecError && err.code === "invalid_plan_request",
+		"client-provided contract sizes must not authorize executable quantities",
+	);
+	for (const invalid of [Number.NaN, Number.POSITIVE_INFINITY, -1]) {
+		mockDailyLoss = invalid;
+		await assert.rejects(() => engine.computeDailyLossUsdt(),
+			(err: unknown) => err instanceof ArbExecError && err.code === "daily_loss_unavailable");
+	}
+	mockDailyLoss = 0;
+	const planDrift = await engine.createExecutionPlan({ operatorId: "admin", request: planRequest() });
 	mockServerQuote = { longBestAsk: 120, shortBestBid: 80, observedAt: clock };
 	await assert.rejects(
 		() => engine.submitOpenPosition({
@@ -1132,13 +1118,10 @@ async function testAuditAdversarialRemediations() {
 
 	// P0-4: Two simultaneous previews for different symbols cannot bypass maxActivePositions=1,
 	// AND rejected 2nd open rolls back plan + step-up consumption cleanly (no orphan consumption!)
-	const ethInput = makeSizingInput(clock, "200");
-	ethInput.economicSymbol = "ETH";
-	ethInput.longSpec = makeSpec({ exchange: "binance", baseAsset: "ETH", contractId: "ETHUSDT", qtyStep: "1", minQty: "1" });
-	ethInput.shortSpec = makeSpec({ exchange: "okx", baseAsset: "ETH", contractId: "ETH-USDT-SWAP", nativeUnit: "contract", contractSize: "1", qtyStep: "1", minQty: "1" });
 
-	const pSol = await engine.createExecutionPlan({ operatorId: "admin", sizingInput: makeSizingInput(clock, "200") });
-	const pEth = await engine.createExecutionPlan({ operatorId: "admin", sizingInput: ethInput });
+	budgetClock += 60_001;
+	const pSol = await engine.createExecutionPlan({ operatorId: "admin", request: planRequest() });
+	const pEth = await engine.createExecutionPlan({ operatorId: "admin", request: planRequest("ETH") });
 
 	// P0-5: REST returns fill with deterministic ID; later WS pushes SAME fill ID -> MUST NOT double count!
 	submitHandler = (p) => ({
@@ -1265,6 +1248,12 @@ async function testAuditAdversarialRemediations() {
 	});
 	assert.equal((await engine.getPosition(solOpen.positionId))?.positionStatus, "FLAT_PENDING_ACCOUNTING");
 
+	const restoreHistory = statements("ws_adl_p06", "2", clock + 200, [{
+		exchange: "binance", exchangeOrderId: "bn_red_ord_p06", exchangeFillId: "bn_red_fill_p06", side: "SELL",
+		fillBaseQty: "2", fillPrice: "99.5", feeUsdt: 0.05, fillTimeMs: clock + 300,
+	}]);
+	clock += 320;
+	budgetClock += 60_001;
 	// P0-7: finalizeAccountingIfClean MUST NOT mark CLOSED_RECONCILED when venue snapshot still shows open position or open order!
 	mockSnapshotPositions = [{ contractId: "SOLUSDT", positionSide: "LONG", baseQty: "0.5" }];
 	const blockedClose = await engine.reconcilePosition(solOpen.positionId, { finalizeAccountingIfClean: true });
@@ -1276,6 +1265,7 @@ async function testAuditAdversarialRemediations() {
 	mockSnapshotOpenOrders = [];
 	const cleanClosed = await engine.reconcilePosition(solOpen.positionId, { finalizeAccountingIfClean: true });
 	assert.equal(cleanClosed.positionStatus, "CLOSED_RECONCILED");
+	restoreHistory();
 
 	// P1-5: Multiple sequential funding amendments succeed (no UNIQUE conflict) AND late actual_bill reopens CLOSED_RECONCILED accounting
 	const lateActual = await engine.recordFundingBillImmutable({
@@ -1315,9 +1305,17 @@ async function testAuditAdversarialRemediations() {
 	assert.equal(amend1.inserted, true);
 	assert.equal(amend2.inserted, true);
 
+	// Finish the previous window and verify that planning cannot bypass its remaining headroom.
+	while (egressBudget.tryAcquire("binance", 1, "new_risk").allowed) {}
+	const beforeDenial = submitLog.length;
+	await assert.rejects(() => engine.createExecutionPlan({ operatorId: "admin", request: planRequest() }),
+		(err: unknown) => err instanceof ArbExecError && err.status === 429);
+	assert.equal(submitLog.length, beforeDenial);
+	budgetClock += 60_001;
+
 	// P0-7: crashAfterFirstLegSubmit leaves leg 2 as INTENT_CREATED -> recoverOnStartup cancels leg 2 without sending!
 	// Use targetNotional="210" so 210 / 100.2 floors cleanly to 2 SOL (1 filled + 1 still in-flight on PARTIALLY_FILLED!)
-	const planCrash2 = await engine.createExecutionPlan({ operatorId: "admin", sizingInput: makeSizingInput(clock, "210") });
+	const planCrash2 = await engine.createExecutionPlan({ operatorId: "admin", request: planRequest() });
 	submitHandler = (p) => ({
 		kind: "ACKED_OR_FILLED",
 		exchangeOrderId: `c1_${p.exchange}`,
@@ -1356,7 +1354,7 @@ async function testAuditAdversarialRemediations() {
 	// P1-4: Daily loss limit exceeded auto-halts and blocks new plans
 	mockDailyLoss = 75; // > maxDailyLossUsdt (50)
 	await assert.rejects(
-		() => engine.createExecutionPlan({ operatorId: "admin", sizingInput: makeSizingInput(clock, "200") }),
+		() => engine.createExecutionPlan({ operatorId: "admin", request: planRequest() }),
 		/单日止损上限/,
 	);
 	assert.equal((await engine.getStatus()).halt.halted, true);
@@ -1455,6 +1453,7 @@ async function testAuditAdversarialRemediations() {
 	const bulkEngine = new ArbExecutionEngine({
 		db: bulkDb,
 		mode: "testnet",
+		serverSizingReader: mockSizingReader(() => clock, makeSizingInput),
 		transport,
 		stepUpAuth: stepUp,
 		streamPool: bulkStreams,
@@ -1604,6 +1603,7 @@ async function testRound2HardeningRegressions() {
 	const engine = new ArbExecutionEngine({
 		db: dbHandle,
 		mode: "testnet",
+		serverSizingReader: mockSizingReader(() => clock, makeSizingInput),
 		transport,
 		stepUpAuth: stepUp,
 		streamPool,
@@ -1630,8 +1630,9 @@ async function testRound2HardeningRegressions() {
 	streamPool.confirmRestReconciled(bnBind.record.identityKey);
 	streamPool.confirmRestReconciled(okxBind.record.identityKey);
 
+	const statements = captureStatements(transport);
 	// === P0-R2-1a: Concurrent reduce with DIFFERENT keys -> ONLY 1 reduce order sent (ZERO double-reduce!) ===
-	const plan1 = await engine.createExecutionPlan({ operatorId: "admin", sizingInput: makeSizingInput(clock, "210") });
+	const plan1 = await engine.createExecutionPlan({ operatorId: "admin", request: planRequest() });
 	const pos1 = await engine.submitOpenPosition({
 		operatorId: "admin",
 		idempotencyKey: "idem_r2_open_1",
@@ -1727,8 +1728,11 @@ async function testRound2HardeningRegressions() {
 	assert.equal(submitLog.length - beforeSameClose, 2, "Only 1 pair (2 legs) of close orders may ever dispatch!");
 
 	// Finalize pos1 to CLOSED_RECONCILED
+	const restoreHistory = statements("ws_r2_adl_1", "1", clock + 50);
+	clock += 60;
 	const pos1Closed = await engine.reconcilePosition(pos1.positionId, { finalizeAccountingIfClean: true });
 	assert.equal(pos1Closed.positionStatus, "CLOSED_RECONCILED");
+	restoreHistory();
 
 	// === P0-R2-1c: Calling close or reduce on CLOSED_RECONCILED returns 409, NEVER consumes step-up, NEVER regresses status! ===
 	const termCloseTok = tok("close", pos1.positionId);
@@ -1753,7 +1757,7 @@ async function testRound2HardeningRegressions() {
 	assert.equal(Number(consumedCnt.rows[0]?.cnt ?? 0), 1, "Rejected terminal close must NOT consume stepUpToken!");
 
 	// === P1-R2-1: Terminal partial-fill IOC (`CANCELLED_VERIFIED`) MUST stay `CANCELLED_VERIFIED` after late WS fill & fetchFills ===
-	const planIoc = await engine.createExecutionPlan({ operatorId: "admin", sizingInput: makeSizingInput(clock, "210") });
+	const planIoc = await engine.createExecutionPlan({ operatorId: "admin", request: planRequest() });
 	submitHandler = (p) => {
 		if (p.exchange === "binance") {
 			// Partial IOC fill (1 of 2 filled, remaining immediately cancelled -> terminal CANCELLED_VERIFIED!)
@@ -1771,10 +1775,10 @@ async function testRound2HardeningRegressions() {
 			kind: "ACKED_OR_FILLED",
 			exchangeOrderId: "okx_ioc_full_1",
 			status: "FILLED",
-			filledBaseQty: "2",
+			filledBaseQty: String(p.body.sz),
 			avgFillPrice: "100.1",
-			feeUsdt: 0.1,
-			fills: [{ exchangeFillId: "okx_ioc_f1", fillBaseQty: "2", fillPrice: "100.1", feeUsdt: 0.1, fillTimeMs: clock + 200 }],
+			feeUsdt: 0.05,
+			fills: [{ exchangeFillId: "okx_ioc_f1", fillBaseQty: String(p.body.sz), fillPrice: "100.1", feeUsdt: 0.05, fillTimeMs: clock + 200 }],
 		};
 	};
 	const iocPos = await engine.submitOpenPosition({
@@ -1784,7 +1788,8 @@ async function testRound2HardeningRegressions() {
 		stepUpToken: tok("open", "SOL"),
 		confirmPhrase: ARB_CONFIRM_PHRASES.open,
 	});
-	assert.equal(iocPos.positionStatus, "IMBALANCED");
+	assert.equal(submitLog.at(-1)?.body.sz, "1", "partial IOC only authorizes one short contract");
+	assert.equal(iocPos.positionStatus, "HEDGED_ACTIVE");
 	const iocIntents = await engine.listIntentsByPosition(iocPos.positionId);
 	const bnIocIntent = iocIntents.find((i) => i.exchange === "binance")!;
 	assert.equal(bnIocIntent.status, "CANCELLED_VERIFIED");
@@ -1826,6 +1831,7 @@ async function testRound2HardeningRegressions() {
 		feeUsdt: 0.025,
 		fillTimeMs: clock + 250,
 	}];
+	clock += 300;
 	const iocAfterRec = await engine.reconcilePosition(iocPos.positionId);
 	assert.equal(iocAfterRec.positionStatus, "IMBALANCED");
 	fetchFillsResult = [];
@@ -1863,6 +1869,7 @@ async function testRound2HardeningRegressions() {
 	const lossEngine = new ArbExecutionEngine({
 		db: lossDb,
 		mode: "testnet",
+		serverSizingReader: mockSizingReader(() => clock, makeSizingInput),
 		transport,
 		stepUpAuth: stepUp,
 		streamPool: new ArbPrivateStreamPool(() => clock),

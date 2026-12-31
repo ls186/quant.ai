@@ -533,6 +533,24 @@ async function testPaperSimulatorRoutesAndIsolation() {
 	assert.equal(microPrev.alignment.worstCase?.conservativeRefPrice, "0.000000009");
 	const microSim = simulatePaperArbExecution(microInput, { seed: 7, nowMs: 1_767_139_200_000 });
 	assert.equal(microSim.alignment.worstCase?.conservativeRefPrice, "0.000000009");
+	for (const leg of [microPrev.alignment.longLeg, microPrev.alignment.shortLeg]) {
+	assert.ok(leg);
+		assert.equal(leg.estimatedNotionalUsdt, 99);
+		assert.equal(leg.estimatedVwapPrice, "0.000000009");
+		assert.equal(leg.estimatedFeeUsdt, 0.0495);
+	}
+	for (const fill of [microSim.longFill, microSim.shortFill]) {
+	assert.ok(fill);
+		assert.equal(fill.avgFillPrice, "0.000000009");
+		assert.equal(fill.filledNotionalUsdt, 99);
+		assert.equal(fill.feeUsdt, 0.0495);
+	}
+	const partial = simulatePaperArbExecution(microInput, { seed: 7, bookStressFactor: 0.95 });
+	assert.ok(partial.longFill && partial.shortFill);
+	assert.equal(partial.longFill.filledBaseQty, "5000000000");
+	assert.equal(partial.longFill.filledNotionalUsdt, 45);
+	assert.equal(partial.shortFill.filledNotionalUsdt, 39.6);
+	assert.equal(partial.shortFill.feeUsdt, 0.0198);
 
 	// P0-5: low explicit shortConservativeUpperPrice cannot undercut shortBestAsk / markPrice; pure BigInt lev=3 margin
 	const lowExplicit = alignCrossExchangeSizing({
@@ -662,6 +680,9 @@ async function testTieredHistoricalReplayAndWorker() {
 	// 4. Separate per-venue margin accounts + same-ms boundary bounds + Worker thread parity
 	const startMs = nowMs - 24 * hourMs;
 	const endMs = nowMs;
+	const hourlyPath = () => Array.from({ length: 24 }, (_, i) => i === 0
+		? { timeMs: startMs, open: 100, high: 100, low: 80, close: 95 }
+		: { timeMs: startMs + i * hourMs, open: i === 1 ? 95 : 100, high: 100, low: 94, close: 100 });
 	const computeInput: HistoricalReplayComputeInput = {
 		tier: "R1",
 		replayKind: "cross_arb",
@@ -701,14 +722,8 @@ async function testTieredHistoricalReplayAndWorker() {
 				],
 				// Price drops 20% mid-window: Binance LONG loses $200 (> $150 balance -> LIQUIDATED independently!)
 				// while OKX SHORT gains $200 (combined net PnL stays ~0, proving per-venue margin isolation!)
-				longCandles: [
-					{ timeMs: startMs, open: 100, high: 100, low: 80, close: 95 },
-					{ timeMs: endMs, open: 95, high: 100, low: 94, close: 100 },
-				],
-				shortCandles: [
-					{ timeMs: startMs, open: 100, high: 100, low: 80, close: 95 },
-					{ timeMs: endMs, open: 95, high: 100, low: 94, close: 100 },
-				],
+				longCandles: hourlyPath(),
+				shortCandles: hourlyPath(),
 				seriesGaps: [],
 			},
 		],
@@ -732,6 +747,29 @@ async function testTieredHistoricalReplayAndWorker() {
 	assert.equal(bnAcc?.finalEquityUsdt, 0, "Liquidated Binance account must stay frozen at 0 instead of accruing rebound gains");
 	assert.equal(okxAcc?.liquidationTriggered, false);
 	assert.equal(workerRes.totals.anyVenueLiquidationTriggered, true);
+	assert.equal(bnAcc?.liquidationAtMs, null, "the hourly low cannot establish an exact liquidation timestamp");
+	assert.deepEqual(bnAcc?.liquidationWindowMs, { startMs, endMs: startMs + hourMs });
+	const clippedInput = { ...computeInput, entryTimestampMs: startMs + 35 * 60_000, exitTimestampMs: endMs - 1 };
+	const clipped = await runHistoricalReplayInWorker(clippedInput);
+	assert.deepEqual(clipped.effectiveWindow, { startMs: startMs + hourMs, endMs: endMs - hourMs });
+	assert.equal(clipped.totals.anyVenueLiquidationTriggered, false, "exclude the crash before entry and the candle in progress");
+	assert.equal(clipped.totals.sameMsAmbiguousEventCount, 0);
+	const skewed = computeHistoricalReplayCore({
+		...computeInput, legs: [{ ...computeInput.legs[0], shortCandles: hourlyPath().filter((_, i) => i !== 6) }],
+	}, false);
+	assert.equal(skewed.totals.netTotalPnlUsdt, null);
+	assert.equal(skewed.dataStatus, "incomplete");
+	const nearMargin = computeHistoricalReplayCore({
+		...computeInput,
+		initialBalancePerVenueUsdt: 210,
+		legs: [{ ...computeInput.legs[0], longFunding: [{
+			timeMs: startMs + hourMs / 2, rawTimestamp: startMs + hourMs / 2, rate: -0.01, rateType: "Regular",
+		}] }],
+	}, false);
+	assert.equal(nearMargin.hourlyStress?.earlyExtreme.liquidation, true);
+	assert.equal(nearMargin.hourlyStress?.lateExtreme.liquidation, false);
+	assert.ok(nearMargin.hourlyStress);
+	assert.ok(nearMargin.hourlyStress.earlyExtreme.netPnlUsdt < nearMargin.hourlyStress.lateExtreme.netPnlUsdt);
 
 	// Same-ms boundary bounds check on a non-liquidated run: conservative < optimistic
 	const nonLiqRes = computeHistoricalReplayCore({ ...computeInput, initialBalancePerVenueUsdt: 2000 }, false);
@@ -770,6 +808,19 @@ async function testTieredHistoricalReplayAndWorker() {
 	});
 	assert.equal(singleMissingHour.meta.status, "incomplete");
 	assert.ok(singleMissingHour.meta.gaps.some((g) => g.startsWith("kline_missing_hours:")));
+	const cutStart = nowMs - 3 * hourMs;
+	const cutRows = [0, 1, 2, 3].map(i => [cutStart + i * hourMs, "100", "101", i % 3 ? "99" : "1", "100", "10"]);
+	const trimmed = await fetchVerifiedResearchHourlyKlines("binance", "BTC", cutStart + 35 * 60_000, nowMs + 300_000, {
+		nowMs: nowMs + 300_000, reserveBudget: () => true, fetcher: async () => cutRows,
+	});
+	assert.equal(trimmed.meta.status, "complete");
+	assert.deepEqual(trimmed.records.map(r => r.timeMs), [cutStart + hourMs, cutStart + 2 * hourMs]);
+	assert.equal((await fetchVerifiedResearchHourlyKlines("binance", "BTC", cutStart, nowMs, {
+		nowMs, reserveBudget: () => true, fetcher: async () => cutRows.slice(1),
+	})).meta.status, "incomplete", "one missing leading hour matters");
+	assert.equal((await fetchVerifiedResearchHourlyKlines("okx", "BTC", cutStart, nowMs, {
+		nowMs, reserveBudget: () => true, fetcher: async () => ({ code: "0", data: cutRows.slice(0, 3).map(r => [...r, "", "", "0"]) }),
+	})).meta.status, "incomplete", "unconfirmed OKX hourly bars are not final");
 
 	// Settled-rate-only bias disclosure check
 	assert.ok(workerRes.biasDisclosures.some((d) => d.includes("settled_rate_only_no_lookahead_selection")));

@@ -2,25 +2,24 @@ import {
 	MAX_FUNDING_AGE_MS,
 	MAX_LEG_SKEW_MS,
 	MAX_QUOTE_AGE_MS,
+	NEXT_WINDOW_HOURS,
 	recent,
-} from "./publicFeeds";
+} from "./crossPairs";
 import type {
 	BoardCategory,
 	CrossBoardCategory,
 	CrossExchangeArbRow,
 	CrossScenarioAccountingInput,
 	CrossScenarioAccountingResult,
-	CuratedAlternateDirection,
 	CuratedMeta,
 	CuratedQualityTier,
 	DiscreteFundingEvent,
 	MarketBoardRow,
 } from "./types";
 
-export const CURATED_RULE_VERSION = "curated-v2.1a-2";
+export const CURATED_RULE_VERSION = "curated-v2.1a-3";
 const DEFAULT_FEE_BPS_PER_LEG = 3; // 4 legs = 12 bps total when using orderbook bid/ask directly
 const DEFAULT_REF_NOTIONAL_USDT = 1000;
-const NEXT_WINDOW_HOURS = 8;
 
 // 10^12 fixed-point decimal scale parsed from normalized decimal strings (no `value * scale` float drift).
 // Preserves full precision for micro-cap meme prices (e.g. 0.0000004), funding rates (0.0000125),
@@ -214,22 +213,25 @@ export function computeCrossLegScenarioAccounting(
 }
 
 /**
- * Build discrete known next-window funding events strictly within `(now, now + windowHours]`.
- * Supports 1h / 4h / 8h funding schedules up to full window without arbitrary 4-event truncation.
+ * Only the next forecast on each leg belongs to the base case. Further
+ * settlements are a separate constant-rate sensitivity, never a ranking input.
  */
-function buildKnownNextWindowEvents(
+function buildFundingForecast(
 	long: MarketBoardRow,
 	short: MarketBoardRow,
 	now: number,
 	windowHours = NEXT_WINDOW_HOURS,
 	refNotionalUsdt = DEFAULT_REF_NOTIONAL_USDT,
-): { events: DiscreteFundingEvent[]; unknownClock: boolean } {
+) {
 	const exitMs = now + windowHours * 3_600_000;
 	const events: DiscreteFundingEvent[] = [];
+	let continuationRate = 0;
+	let hasPeriod = true;
 	let unknownClock = false;
 
 	for (const [leg, row] of [["long", long], ["short", short]] as const) {
-		if (row.fundingRate === null || !Number.isFinite(row.fundingRate)) {
+		if (row.fundingRate === null || !Number.isFinite(row.fundingRate) ||
+			!recent(row.fundingAt ?? row.observedAt, MAX_FUNDING_AGE_MS, now)) {
 			unknownClock = true;
 			continue;
 		}
@@ -237,23 +239,15 @@ function buildKnownNextWindowEvents(
 			unknownClock = true;
 			continue;
 		}
-		const intervalHours = Math.max(1, Number(row.fundingIntervalHours) || 8);
-		const intervalMs = intervalHours * 3_600_000;
-		const maxSteps = Math.ceil(windowHours / intervalHours) + 1;
-		let t = row.nextFundingTimeMs;
-		let count = 0;
-		while (t <= exitMs && count < maxSteps) {
-			events.push({
-				leg,
-				settlementTimeMs: t,
-				notionalUsdt: refNotionalUsdt,
-				rate: row.fundingRate,
-			});
-			t += intervalMs;
-			count++;
-		}
+		const t = row.nextFundingTimeMs;
+		if (t > exitMs) continue;
+		events.push({ leg, settlementTimeMs: t, notionalUsdt: refNotionalUsdt, rate: row.fundingRate });
+		const intervalMs = row.fundingIntervalHours * 3_600_000;
+		if (!Number.isFinite(intervalMs) || intervalMs <= 0) hasPeriod = false;
+		else continuationRate += (leg === "long" ? -1 : 1) * row.fundingRate * (1 + Math.floor((exitMs - t) / intervalMs));
 	}
-	return { events, unknownClock };
+	return { events, unknownClock, continuationFundingBps: unknownClock || !hasPeriod
+		? null : roundDecimal(continuationRate * 10_000, 2) };
 }
 
 /**
@@ -292,7 +286,7 @@ export function evaluateCuratedCrossCandidate(
 		? Math.max(0, now - Math.min(long.fundingAt, short.fundingAt))
 		: null;
 
-	const { events, unknownClock } = buildKnownNextWindowEvents(long, short, now, NEXT_WINDOW_HOURS, DEFAULT_REF_NOTIONAL_USDT);
+	const { events, unknownClock, continuationFundingBps } = buildFundingForecast(long, short, now);
 
 	if (board === "cross_arb") {
 		if (!longFundingFresh || !shortFundingFresh) {
@@ -303,6 +297,9 @@ export function evaluateCuratedCrossCandidate(
 		}
 		if (pair.dailyFundingSpreadPct === null || pair.dailyFundingSpreadPct <= 0) {
 			hardFailures.push("当前方向费率差非正");
+		}
+		if (!unknownClock && events.reduce((net, ev) => net + (ev.leg === "short" ? ev.rate : -ev.rate), 0) <= 0) {
+			hardFailures.push("窗口内下次预测净费率非正");
 		}
 	}
 	if (board === "cross_spread" && (pair.entryPriceSpreadBps === null || pair.entryPriceSpreadBps <= 0)) {
@@ -386,14 +383,14 @@ export function evaluateCuratedCrossCandidate(
 		maxAdvanceFundingBps = unknownClock
 			? null
 			: roundDecimal((conv.maxCumulativeAdvanceUsdt / DEFAULT_REF_NOTIONAL_USDT) * 10_000, 2);
-		breakEvenStatus = unknownClock ? "下次结算时点未知 / 证据不足" : conv.breakEvenLabel;
+		breakEvenStatus = unknownClock ? "下次结算时点未知 / 证据不足" : conv.breakEvenLabel.replace("已知结算", "预测结算");
 	}
 
 	// Build at most 3 concise ranking drivers + 1 primary uncertainty
 	const topDrivers: string[] = [];
 	if (board === "cross_arb") {
 		if (nextWindowFundingBps !== null) {
-			topDrivers.push(`未来 ${NEXT_WINDOW_HOURS}H 已知结算净费率 ${nextWindowFundingBps >= 0 ? "+" : ""}${nextWindowFundingBps} bps`);
+			topDrivers.push(`未来 ${NEXT_WINDOW_HOURS}H 各腿下次预测净费率 ${nextWindowFundingBps >= 0 ? "+" : ""}${nextWindowFundingBps} bps`);
 		}
 		if (pair.dailyFundingSpreadPct !== null) {
 			topDrivers.push(`归一化日化费率差 ${pair.dailyFundingSpreadPct >= 0 ? "+" : ""}${pair.dailyFundingSpreadPct.toFixed(3)}%`);
@@ -432,6 +429,7 @@ export function evaluateCuratedCrossCandidate(
 		quoteAgeMs,
 		fundingAgeMs,
 		nextWindowFundingBps,
+		continuationFundingBps,
 		nextWindowConvergenceNetBps,
 		nextWindowFlatNetBps,
 		nextWindowWidenNetBps,
@@ -440,38 +438,8 @@ export function evaluateCuratedCrossCandidate(
 	};
 }
 
-/**
- * Enumerate ALL 6 directed combinations (long != short) per symbol BEFORE filtering/ranking,
- * evaluate curated eligibility & discrete scenario accounting for each, pick the best qualified
- * directed candidate per symbol while retaining all remaining directed pairs in `alternateDirections`,
- * and sort strictly by transparent multi-field criteria (never an uncalibrated 0-100 score).
- */
-export function buildCuratedCrossCandidates(
-	groupedRows: Map<string, MarketBoardRow[]>,
-	board: CrossBoardCategory,
-	now: number,
-	evaluateDirected: (
-		long: MarketBoardRow,
-		short: MarketBoardRow,
-		priceBoard: boolean,
-		now: number,
-		venues: CrossExchangeArbRow["venues"],
-	) => CrossExchangeArbRow | null,
-	buildVenuesMap: (rows: MarketBoardRow[]) => CrossExchangeArbRow["venues"],
-	filters: {
-		query?: string;
-		minVolume24h?: number;
-		maxSpreadBps?: number;
-		onlyPositiveArb?: boolean;
-		excludeStablecoins?: boolean;
-		isStable: (symbol: string) => boolean;
-		heldSymbols?: ReadonlySet<string>;
-	},
-): CrossExchangeArbRow[] {
+export function directedComparator(board: CrossBoardCategory) {
 	const priceBoard = board === "cross_spread";
-	const q = filters.query?.trim().toUpperCase();
-	const results: CrossExchangeArbRow[] = [];
-
 	const tierOrder = (t: CuratedQualityTier): number =>
 		t === "review_ready" ? 0 : t === "screened_only" ? 1 : 2;
 
@@ -507,73 +475,7 @@ export function buildCuratedCrossCandidates(
 		return keyA.localeCompare(keyB);
 	};
 
-	for (const [symbol, rows] of groupedRows.entries()) {
-		if (rows.length < 2) continue;
-		if (q && !symbol.includes(q)) continue;
-		if (filters.excludeStablecoins !== false && filters.isStable(symbol)) continue;
-
-		const venues = buildVenuesMap(rows);
-		const directedList: CrossExchangeArbRow[] = [];
-
-		for (let i = 0; i < rows.length; i++) {
-			for (let j = 0; j < rows.length; j++) {
-				if (i === j) continue;
-				const long = rows[i];
-				const short = rows[j];
-				const evaluated = evaluateDirected(long, short, priceBoard, now, venues);
-				if (!evaluated) continue;
-
-				if (evaluated.minLegVolume24h < (filters.minVolume24h ?? 0)) continue;
-				if (filters.onlyPositiveArb && (evaluated.dailyFundingSpreadPct ?? 0) <= 0) continue;
-				const maxSp = filters.maxSpreadBps;
-				if (
-					maxSp && maxSp > 0 &&
-					((evaluated.venues[long.exchange]?.spreadBps ?? Infinity) > maxSp ||
-						(evaluated.venues[short.exchange]?.spreadBps ?? Infinity) > maxSp)
-				) {
-					continue;
-				}
-
-				const curated = evaluateCuratedCrossCandidate(evaluated, long, short, board, now);
-				const tagged: CrossExchangeArbRow = {
-					...evaluated,
-					candidateKey: `cross:${symbol}:${long.exchange}->${short.exchange}:${board}`,
-					tags: filters.heldSymbols?.has(symbol) && !evaluated.tags.includes("held")
-						? [...evaluated.tags, "held"]
-						: evaluated.tags,
-					curated,
-				};
-				directedList.push(tagged);
-			}
-		}
-
-		if (!directedList.length) continue;
-		directedList.sort(compareDirected);
-
-		const primary = directedList[0];
-		const alternates: CuratedAlternateDirection[] = directedList.slice(1).map((alt) => ({
-			candidateKey: alt.candidateKey!,
-			longExchange: alt.longExchange,
-			shortExchange: alt.shortExchange,
-			tier: alt.curated?.tier ?? "excluded",
-			entryPriceSpreadBps: alt.entryPriceSpreadBps,
-			dailyFundingSpreadPct: alt.dailyFundingSpreadPct,
-			annualizedSpreadPct: alt.annualizedSpreadPct,
-			nextWindowFundingBps: alt.curated?.nextWindowFundingBps ?? null,
-			minLegVolume24h: alt.minLegVolume24h,
-			gateFailures: alt.curated?.gateFailures ?? [],
-		}));
-
-		results.push({
-			...primary,
-			curated: primary.curated
-				? { ...primary.curated, alternateDirections: alternates }
-				: undefined,
-		});
-	}
-
-	results.sort(compareDirected);
-	return results;
+	return compareDirected;
 }
 
 /**

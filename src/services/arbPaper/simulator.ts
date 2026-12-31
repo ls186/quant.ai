@@ -18,9 +18,11 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { type Client, createClient } from "@libsql/client";
-import { decimalToNumber, formatDecimal, parseDecimal } from "./decimalMath";
+import { addDec, averagePrice, decimalToNumber, divDecFloorInt, formatDecimal, mulDec, mulDecInt,
+	parseDecimal, subDec, takerFeeUsdt } from "./decimalMath";
 import {
 	alignCrossExchangeSizing,
+	paperDepthNotional,
 	type ArbVenue,
 	evaluateResidualLimits,
 	type ResidualEvaluation,
@@ -99,7 +101,7 @@ export interface PaperSimulationRun {
 	createdAt: string;
 }
 
-export const PAPER_SIMULATOR_VERSION = "arb-paper-v2.2a-1";
+export const PAPER_SIMULATOR_VERSION = "arb-paper-v2.2a-2";
 const MAX_PAPER_RUNS_PER_PRINCIPAL = 60;
 
 /** Mulberry32 deterministic PRNG */
@@ -297,36 +299,28 @@ export function simulatePaperArbExecution(
 		const latencyMs = Math.round(25 + rng() * 335);
 		// Independent visible liquidity retention factor during network flight
 		const baseRetention = typeof options.bookStressFactor === "number"
-			? Math.max(0, Math.min(1, 1 - options.bookStressFactor))
-			: (0.45 + rng() * 0.85); // can be >1 (full fill) or <1 (partial)
+			? subDec(parseDecimal(1), parseDecimal(Math.max(0, Math.min(1, options.bookStressFactor))))
+			: parseDecimal(0.45 + rng() * 0.85); // can be >1 (full fill) or <1 (partial)
 		// Independent small probability (6%) that price moves past protective IOC limit before arrival
 		const priceEscaped = rng() < 0.06;
 
 		const requestedSteps = BigInt(leg.integerSteps);
 		const baseStep = parseDecimal(leg.baseStep);
-		const availDepthBase = decimalToNumber(parseDecimal(leg.depth.availableBaseQty));
+		const availDepthBase = parseDecimal(leg.depth.availableBaseQty);
 		const reqBaseNum = decimalToNumber(parseDecimal(leg.baseQty));
-		const effectiveAvailBase = priceEscaped ? 0 : Math.min(reqBaseNum, availDepthBase * baseRetention);
-
-		// Discretize filled quantity to integer multiples of baseStep (strictly 0 when price escaped!)
-		const stepNum = decimalToNumber(baseStep);
-		const filledStepsNum = priceEscaped
-			? 0
-			: (stepNum > 0 ? Math.min(Number(requestedSteps), Math.floor((effectiveAvailBase + 1e-12) / stepNum)) : 0);
-		const filledSteps = BigInt(Math.max(0, filledStepsNum));
-		const filledBaseDec = { value: baseStep.value * filledSteps, scale: baseStep.scale };
+		const availableSteps = priceEscaped ? 0n : divDecFloorInt(mulDec(availDepthBase, baseRetention), baseStep);
+		const filledSteps = availableSteps < requestedSteps ? availableSteps : requestedSteps;
+		const filledBaseDec = mulDecInt(baseStep, filledSteps);
 		const filledBaseNum = decimalToNumber(filledBaseDec);
 		const fillRatio = reqBaseNum > 0 ? Number((filledBaseNum / reqBaseNum).toFixed(6)) : 0;
 
-		// Fill price stays strictly within protective limit (BUY <= limit, SELL >= limit)
-		const vwapNum = leg.estimatedVwapPrice ? Number(leg.estimatedVwapPrice) : Number(leg.protectiveLimitPrice);
-		const limitNum = Number(leg.protectiveLimitPrice);
-		const drift = rng() * 0.5; // moves up to halfway from VWAP toward protective limit
-		const fillPriceNum = leg.side === "BUY"
-			? Math.min(limitNum, vwapNum + (limitNum - vwapNum) * drift)
-			: Math.max(limitNum, vwapNum - (vwapNum - limitNum) * drift);
-		const filledNotionalUsdt = Number((filledBaseNum * fillPriceNum).toFixed(6));
-		const feeUsdt = Number((filledNotionalUsdt * Math.max(0, takerFeeBps) / 10000).toFixed(6));
+		// Rewalk the filled prefix. Interpolate *notional* toward the limit
+		// to avoid losing sub-tick VWAP precision even on partial fills.
+		const visible = paperDepthNotional(input, leg, filledBaseDec);
+		const atLimit = mulDec(filledBaseDec, parseDecimal(leg.protectiveLimitPrice));
+		const cash = addDec(visible, mulDec(subDec(atLimit, visible), parseDecimal(rng() * 0.5)));
+		const filledNotionalUsdt = Number(decimalToNumber(cash).toFixed(6));
+		const feeUsdt = takerFeeUsdt(cash, takerFeeBps);
 
 		const status: PaperLegFillReceipt["status"] = filledSteps === 0n
 			? "EXPIRED_NO_FILL"
@@ -349,7 +343,7 @@ export function simulatePaperArbExecution(
 			filledBaseQty: filledSteps === 0n ? "0" : formatDecimal(filledBaseDec),
 			fillRatio,
 			protectiveLimitPrice: leg.protectiveLimitPrice,
-			avgFillPrice: filledSteps === 0n ? null : fillPriceNum.toFixed(8).replace(/\.?0+$/, ""),
+			avgFillPrice: averagePrice(cash, filledBaseDec),
 			filledNotionalUsdt,
 			feeUsdt,
 			latencyMs,

@@ -14,7 +14,10 @@ import type {
 	SelectionSnapshotSummary,
 } from "./types";
 
-const FRAME_STORE_MAX = 4_000;
+// Two generations of all simultaneous views, including all six directions.
+// Retain only compact selection receipts, never full feeds or analysis reports.
+export const MAX_BOARD_CLIENTS = 32;
+const FRAME_GENERATION_SIZE = MAX_BOARD_CLIENTS * 100 * 6;
 const FRAME_STORE_TTL_MS = 5 * 60_000;
 const SESSION_STORE_MAX_PRINCIPALS = 256;
 const SESSION_STORE_MAX_ITEMS = 64;
@@ -141,7 +144,8 @@ interface StoredSelection {
 }
 
 // Tier 1: bounded short-lived frame buffer (zero DB writes per SSE frame, zero user/holding fields).
-const frameStore = new Map<string, StoredSelection>();
+let frameStore = new Map<string, StoredSelection>();
+let previousFrames = new Map<string, StoredSelection>();
 // Tier 2: per-principal frozen selection pool (true LRU on both outer principal map & inner items, 30m TTL).
 const sessionStore = new Map<string, Map<string, StoredSelection>>();
 
@@ -170,21 +174,42 @@ function pruneExpired(map: Map<string, StoredSelection>, now: number): void {
 
 export function clearSelectionStore(): void {
 	frameStore.clear();
+	previousFrames.clear();
 	sessionStore.clear();
 }
 
 function computeSelectionId(
 	candidateKey: string,
-	board: BoardCategory,
 	filterHash: string,
-	observedAt: number,
-	rank: number,
+	summary: SelectionSnapshotSummary,
+	evidence: unknown[],
 ): string {
 	const digest = createHash("sha256")
-		.update(JSON.stringify([candidateKey, board, filterHash, observedAt, rank]))
+		.update(JSON.stringify([candidateKey, filterHash, summary, evidence]))
 		.digest("hex")
-		.slice(0, 16);
+		.slice(0, 24);
 	return `sel_${digest}`;
+}
+
+function rememberFrame(record: SelectionRecord, now: number) {
+	// Rotate whole generations instead of scanning deleted Map entries for
+	// every eviction during a full refresh.
+	if (frameStore.size >= FRAME_GENERATION_SIZE && !frameStore.has(record.selectionId)) {
+		previousFrames = frameStore;
+		frameStore = new Map();
+	}
+	const existing = frameStore.get(record.selectionId) ?? previousFrames.get(record.selectionId);
+	if (existing && existing.expiresAt > now) {
+		existing.expiresAt = now + FRAME_STORE_TTL_MS;
+		frameStore.set(record.selectionId, existing);
+		return;
+	}
+	for (const key of ["instrumentRef", "longInstrumentRef", "shortInstrumentRef"] as const) {
+		if (record[key] && !Object.isFrozen(record[key])) record[key] = Object.freeze({ ...record[key] });
+	}
+	Object.freeze(record.summary);
+	Object.freeze(record);
+	frameStore.set(record.selectionId, { record, expiresAt: now + FRAME_STORE_TTL_MS });
 }
 
 export function registerSingleRowSelection(
@@ -192,6 +217,7 @@ export function registerSingleRowSelection(
 	query: MarketBoardQuery,
 	rank: number,
 	now = Date.now(),
+	filterHash = computeFilterHash(query),
 ): { candidateKey: string; selectionId: string; instrumentRef: InstrumentRef } {
 	const instrumentRef =
 		row.instrumentRef ??
@@ -203,8 +229,6 @@ export function registerSingleRowSelection(
 			unitScale: 1,
 		});
 	const candidateKey = buildSingleCandidateKey(row, "neutral");
-	const filterHash = computeFilterHash(query);
-	const selectionId = computeSelectionId(candidateKey, query.board, filterHash, row.observedAt, rank);
 	const summary: SelectionSnapshotSummary = {
 		symbol: row.symbol,
 		scope: row.exchange,
@@ -219,6 +243,12 @@ export function registerSingleRowSelection(
 		observedAt: row.observedAt,
 		rank,
 	};
+	const selectionId = computeSelectionId(candidateKey, filterHash, summary, [
+		instrumentRef, row.bid, row.ask, row.bookAt, row.fundingAt, row.nextFundingTimeMs,
+		row.fundingIntervalHours, row.priceChange5m, row.priceChange15m, row.priceChange1h, row.priceChange24h,
+		row.openInterestUsd, row.oiChange15mPct, row.basisBps, row.amplitude24hPct, row.rangePos24h,
+		row.listedDays, row.curated?.ruleVersion,
+	]);
 	const record: SelectionRecord = {
 		selectionId,
 		candidateKey,
@@ -233,7 +263,7 @@ export function registerSingleRowSelection(
 		instrumentRef,
 		summary,
 	};
-	lruSet(frameStore, selectionId, { record, expiresAt: now + FRAME_STORE_TTL_MS }, FRAME_STORE_MAX);
+	rememberFrame(record, now);
 	return { candidateKey, selectionId, instrumentRef };
 }
 
@@ -244,11 +274,19 @@ export function registerCrossRowSelection(
 	longInstrumentRef?: InstrumentRef,
 	shortInstrumentRef?: InstrumentRef,
 	now = Date.now(),
+	filterHash = computeFilterHash(query),
 ): { candidateKey: string; selectionId: string } {
 	const board: "cross_arb" | "cross_spread" = query.board === "cross_spread" ? "cross_spread" : "cross_arb";
+	return registerPreparedSelection(prepareCrossSelection(row, board, longInstrumentRef, shortInstrumentRef), rank, now, filterHash);
+}
+
+// Alternate directions share the public quotes and cost model across filters. The worker
+// computes the quote-dependent part once and transfers only what resolving an ID needs.
+export function prepareCrossSelection(
+	row: CrossExchangeArbRow, board: "cross_arb" | "cross_spread",
+	longInstrumentRef = row.longInstrumentRef, shortInstrumentRef = row.shortInstrumentRef,
+) {
 	const candidateKey = buildCrossCandidateKey(row.symbol, row.longExchange, row.shortExchange, board);
-	const filterHash = computeFilterHash(query);
-	const selectionId = computeSelectionId(candidateKey, board, filterHash, row.observedAt, rank);
 	const summary: SelectionSnapshotSummary = {
 		symbol: row.symbol,
 		scope: "cross",
@@ -264,24 +302,42 @@ export function registerCrossRowSelection(
 		liquidityGrade: row.liquidityGrade,
 		settlementMismatch: row.settlementMismatch,
 		observedAt: row.observedAt,
-		rank,
 	};
-	const record: SelectionRecord = {
-		selectionId,
-		candidateKey,
-		scope: "cross",
-		board,
-		assetClass: "crypto_perp",
-		symbol: row.symbol,
-		filterHash,
-		rank,
-		selectedAt: now,
-		observedAt: row.observedAt,
-		longInstrumentRef,
-		shortInstrumentRef,
-		summary,
-	};
-	lruSet(frameStore, selectionId, { record, expiresAt: now + FRAME_STORE_TTL_MS }, FRAME_STORE_MAX);
+	const digest = createHash("sha256").update(JSON.stringify([
+		candidateKey, summary, longInstrumentRef, shortInstrumentRef, row.venues[row.longExchange], row.venues[row.shortExchange],
+		row.longFundingRate, row.shortFundingRate, row.curated?.ruleVersion,
+		row.curated?.nextWindowFundingBps, row.curated?.continuationFundingBps,
+	])).digest("hex");
+	return { candidateKey, longInstrumentRef, shortInstrumentRef, summary, digest };
+}
+
+// Worker responses may share one quote across 32 filters. Keep one frozen
+// copy per prepared direction and rank. Filter, ID and timestamps stay private
+// to each receipt. A changed rank replaces this entry without mutating old IDs.
+type PreparedSelection = ReturnType<typeof prepareCrossSelection>;
+type FrozenQuote = Pick<SelectionRecord, "summary" | "longInstrumentRef" | "shortInstrumentRef">;
+const frozenQuotes = new WeakMap<PreparedSelection, FrozenQuote>();
+
+export function registerPreparedSelection(
+	input: PreparedSelection, rank: number, now: number, filterHash: string,
+) {
+	const { candidateKey, longInstrumentRef, shortInstrumentRef, summary, digest } = input;
+	let quote = frozenQuotes.get(input);
+	if (!quote || quote.summary.rank !== rank) {
+		quote = {
+			longInstrumentRef: longInstrumentRef && Object.freeze({ ...longInstrumentRef }),
+			shortInstrumentRef: shortInstrumentRef && Object.freeze({ ...shortInstrumentRef }),
+			summary: Object.freeze({ ...summary, rank }),
+		};
+		frozenQuotes.set(input, quote);
+	}
+	const id = createHash("sha256").update(`${digest}:${filterHash}:${rank}`).digest("hex").slice(0, 24);
+	const selectionId = `sel_${id}`;
+	rememberFrame({
+		selectionId, candidateKey, scope: "cross", board: summary.board, assetClass: "crypto_perp",
+		symbol: summary.symbol, filterHash, rank, selectedAt: now, observedAt: summary.observedAt,
+		longInstrumentRef: quote.longInstrumentRef, shortInstrumentRef: quote.shortInstrumentRef, summary: quote.summary,
+	}, now);
 	return { candidateKey, selectionId };
 }
 
@@ -296,9 +352,12 @@ export function lookupSelection(
 		if (hit && hit.expiresAt > now) return hit.record;
 		if (hit) userMap.delete(selectionId);
 	}
-	const frameHit = lruTouch(frameStore, selectionId);
+	const frameHit = frameStore.get(selectionId) ?? previousFrames.get(selectionId);
 	if (frameHit && frameHit.expiresAt > now) return frameHit.record;
-	if (frameHit) frameStore.delete(selectionId);
+	if (frameHit) {
+		frameStore.delete(selectionId);
+		previousFrames.delete(selectionId);
+	}
 	return null;
 }
 

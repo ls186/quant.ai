@@ -2,13 +2,24 @@ import assert from 'node:assert/strict';
 import {mkdtempSync,mkdirSync,writeFileSync,unlinkSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join,dirname} from 'node:path';
+import {collectManifest} from '../../scripts/deploy-ecs.mjs';
 import {inventoryRuntime,verifyRuntime} from '../../scripts/runtime-manifest.mjs';
 const root=mkdtempSync(join(tmpdir(),'runtime-manifest-'));
 function write(name,text){mkdirSync(dirname(join(root,name)),{recursive:true});writeFileSync(join(root,name),text);}
 for(const name of ['dist/index.js','dist/build-identity.json','public/index.html','public-compressed/index.html.gz','package.json','package-lock.json','scripts/container-healthcheck.mjs'])write(name,name);
 write('package.json','{}');
 write('.env','fixture secret not inventoried');write('.voltagent/trading.db','fixture database not inventoried');
-const baseline=inventoryRuntime(root);assert.equal(baseline.files.length,7);assert(verifyRuntime(root,baseline).ok);
+write('package-lock.json','{}');
+write('dist/forward-report.cjs','report');
+for (const worker of ['board-curated.cjs','board-storage.cjs']) {
+  for (const inventory of [collectManifest,inventoryRuntime]) {
+    assert.throws(()=>inventory(root), error=>error.message.includes(worker), `Must reject missing ${worker}`);
+  }
+  write(`dist/${worker}`,worker);
+}
+const deployment=collectManifest(root);
+assert(deployment.files['dist/board-curated.cjs'] && deployment.files['dist/board-storage.cjs']);
+const baseline=inventoryRuntime(root);assert.equal(baseline.files.length,10);assert(verifyRuntime(root,baseline).ok);
 write('dist/runtime-manifest.json',JSON.stringify(baseline));assert(verifyRuntime(root,baseline).ok,'Manifest must not hash itself');
 write('public/index.html','stale page');assert.deepEqual(verifyRuntime(root,baseline).changed,['public/index.html']);
 write('public/index.html','public/index.html');unlinkSync(join(root,'public-compressed/index.html.gz'));

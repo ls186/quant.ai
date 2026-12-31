@@ -472,6 +472,7 @@ export async function initializeArbSchema(db: Pick<Client, "execute">): Promise<
 			created_at TEXT NOT NULL
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_arb_oe_intent ON arb_order_events (intent_id, created_at ASC)`,
+		"CREATE INDEX IF NOT EXISTS idx_arb_oe_position_type ON arb_order_events (position_id, event_type)",
 		// Immutable append-only fills table; unique per exchange scope; conflicting duplicate goes to arb_conflict_queue
 		`CREATE TABLE IF NOT EXISTS arb_leg_fills (
 			fill_record_id TEXT PRIMARY KEY,
@@ -494,6 +495,8 @@ export async function initializeArbSchema(db: Pick<Client, "execute">): Promise<
 			created_at TEXT NOT NULL,
 			UNIQUE (network, exchange, account_key, contract_id, exchange_fill_id)
 		)`,
+		"CREATE INDEX IF NOT EXISTS idx_arb_fills_position ON arb_leg_fills (position_id)",
+		"CREATE INDEX IF NOT EXISTS idx_arb_fills_intent ON arb_leg_fills (intent_id)",
 		// Immutable append-only funding ledger (actual bills unique; multiple sequential amendments allowed!)
 		`CREATE TABLE IF NOT EXISTS arb_funding_ledger (
 			ledger_id TEXT PRIMARY KEY,
@@ -511,6 +514,7 @@ export async function initializeArbSchema(db: Pick<Client, "execute">): Promise<
 			amends_ledger_id TEXT,
 			created_at TEXT NOT NULL
 		)`,
+		"CREATE INDEX IF NOT EXISTS idx_arb_funding_position ON arb_funding_ledger (position_id)",
 		`CREATE UNIQUE INDEX IF NOT EXISTS idx_arb_funding_actual_unique
 			ON arb_funding_ledger (network, exchange, account_key, external_bill_id)
 			WHERE entry_kind = 'actual_bill'`,

@@ -22,6 +22,7 @@ import {
 	getBinanceOiSample,
 	refreshBinanceTopOiSamples,
 } from "./enrichmentFeeds";
+import { MAX_FUNDING_AGE_MS, MAX_QUOTE_AGE_MS, recent } from "./crossPairs";
 import { classifyFieldFreshness, marketBoardRealtimeHub } from "./realtimeHub";
 import { buildInstrumentRef } from "./selectionStore";
 import type { MarketBoardExchange, MarketBoardRow, VenueFeedHealth } from "./types";
@@ -29,14 +30,7 @@ import type { MarketBoardExchange, MarketBoardRow, VenueFeedHealth } from "./typ
 const BINANCE_PUBLIC_BASE = "https://fapi.binance.com";
 const TICKER_TTL_MS = 10_000;
 const BINANCE_TICKER_TTL_MS = 20_000;
-export const MAX_QUOTE_AGE_MS = 40_000;
-export const MAX_FUNDING_AGE_MS = 75_000;
-export const MAX_LEG_SKEW_MS = 20_000;
-
-export function recent(at: number, maxAge: number, now = Date.now()): boolean {
-	return Number.isFinite(at) && at > 0 && at <= now + 5_000 && now - at <= maxAge;
-}
-
+export { MAX_LEG_SKEW_MS, MAX_FUNDING_AGE_MS, MAX_QUOTE_AGE_MS, recent } from "./crossPairs";
 function eventTime(value: unknown, received: number) {
 	const ts = num(value);
 	if (!ts || ts <= 0) return 0;
@@ -87,20 +81,26 @@ export function setMarketBoardTestOverrides(overrides?: {
 const cacheStore = new Map<string, CacheBucket<any>>();
 const seriesStore = new Map<string, CacheBucket<any>>();
 const inflightStore = new Map<string, Promise<any>>();
-const failCooldownStore = new Map<string, { until: number; error: string }>();
+const failCooldownStore = new Map<string, { until: number; error: string; issue: VenueFeedHealth["issue"] }>();
 const rollingHistory = new Map<string, HistoryPoint[]>();
 // Keep only the latest normalized version for each venue. HTTP payloads are
 // already coalesced by cachedRead, including when many SSE timers fire at once.
-type Version = { fetchedAt: number; stale: boolean };
+type Version = { fetchedAt: number; stale: boolean; issue?: VenueFeedHealth["issue"] };
 const loading = new Map<MarketBoardExchange, Promise<RawVenueSnapshot>>();
 const normalized = new Map<MarketBoardExchange, { key: string; expiresAt: number; snapshot: RawVenueSnapshot }>();
 function versionOf(...sources: Version[]) {
-	return sources.map(s => s.stale ? "-" : s.fetchedAt).join("/");
+	return sources.map(s => s.stale ? s.issue ?? "-" : s.fetchedAt).join("/");
 }
 
 function publish(snapshot: RawVenueSnapshot, key: string, expiresAt = Infinity) {
 	const { exchange, health } = snapshot;
 	venueHealthMap[exchange] = health;
+	// Clear the board's transient HTTP diagnostics only after a healthy refresh.
+	// The shared exchange limiter owns its cooldown and is never reset here.
+	if (health.ok && !health.stale && !health.coolingDown && health.issue !== "upstream_limit") {
+		marketBoardRealtimeHub.clearDegraded(exchange, "http_429");
+		marketBoardRealtimeHub.clearDegraded(exchange, "http_418");
+	}
 	for (const row of [...snapshot.rows, ...(snapshot.equities ?? [])]) {
 		expiresAt = Math.min(expiresAt, row.observedAt + MAX_QUOTE_AGE_MS,
 			(row.bookAt ?? Infinity) + MAX_QUOTE_AGE_MS, (row.fundingAt ?? Infinity) + MAX_FUNDING_AGE_MS,
@@ -295,8 +295,51 @@ function computeRollingMetrics(
 
 // A board-specific ceiling *inside* the normal exchange budget. Back off
 // quickly when trading or discovery is waiting. Never bypass a real IP fuse.
-const requestCosts = new Map<string, { at: number; cost: number }[]>();
-class BoardBudgetError extends Error {}
+const requestCosts = new Map<string, { at: number; cost: number; optional: boolean }[]>();
+class BoardBudgetError extends Error {
+	constructor(message: string, readonly issue: "local_quota" | "spare_wait" = "local_quota") {
+		super(message);
+	}
+}
+class BoardThrottleError extends Error {}
+
+function feedIssue(error: unknown): VenueFeedHealth["issue"] {
+	if (error instanceof BoardThrottleError) return "upstream_limit";
+	if (error instanceof BoardBudgetError) return error.issue;
+	return "unavailable";
+}
+
+function attachIssue(health: VenueFeedHealth, expired: boolean, ...sources: Version[]) {
+	const throttled = sources.some(x => x.issue === "upstream_limit");
+	const issue = throttled ? "upstream_limit" : sources.find(x => x.issue)?.issue;
+	if (throttled) health.coolingDown = true;
+	if (expired && !health.ok) health.issue = "expired_quotes";
+	else if (issue) health.issue = issue;
+	if (health.issue) health.stale = true;
+}
+
+function failedSnapshot(exchange: MarketBoardExchange, error: unknown): RawVenueSnapshot {
+	const issue = feedIssue(error);
+	const health = {
+		...venueHealthMap[exchange], ok: false, stale: true, symbolCount: 0, issue,
+		coolingDown: issue === "upstream_limit" || isExchangeEndpointCoolingDown("ticker", exchange),
+		error: "行情暂不可用",
+	};
+	normalized.delete(exchange);
+	venueHealthMap[exchange] = health;
+	return { exchange, rows: [], health };
+}
+
+// Reserve an entire worst-case rolling minute even on a cold start. The first
+// fetch uses only a fraction of that cost and is not a measure of spare capacity.
+const perMinute = (ttlMs: number) => Math.ceil(60_000 / ttlMs);
+const restReserve: Record<MarketBoardExchange, number> = {
+	binance: 2 + perMinute(BINANCE_TICKER_TTL_MS) *
+		(publicWeight("/fapi/v1/ticker/24hr") + publicWeight("/fapi/v1/ticker/bookTicker")) +
+		perMinute(DERIVATIVE_TTL_MS) * publicWeight("/fapi/v1/premiumIndex"),
+	okx: 1 + perMinute(TICKER_TTL_MS) + 4 * perMinute(DERIVATIVE_TTL_MS),
+	gate: 2 + perMinute(TICKER_TTL_MS),
+};
 
 function getLocalBudgetUsage(exchange: MarketBoardExchange, history: boolean, now = Date.now()): { used: number; limit: number } {
 	const key = exchange + (history ? ":analysis" : ":market");
@@ -327,23 +370,32 @@ export function getMarketBoardHubDiagnostics(now = Date.now()) {
 
 export function tryReserveBoardBudget(exchange: MarketBoardExchange, history: boolean, weight: number): boolean {
 	try {
-		reserveBoardBudget(exchange, history, weight);
+		// The only external market consumers are optional OI and sentiment.
+		reserveBoardBudget(exchange, history, weight, !history);
 		return true;
 	} catch {
 		return false;
 	}
 }
 
-function reserveBoardBudget(exchange: MarketBoardExchange, history: boolean, weight: number) {
+function reserveBoardBudget(exchange: MarketBoardExchange, history: boolean, weight: number, optional = false) {
 	const key = exchange + (history ? ":analysis" : ":market");
 	const now = Date.now();
 	const costs = (requestCosts.get(key) ?? []).filter(x => x.at > now - 60_000);
 	const limit = history ? 32 : getExchangeCapabilities(exchange).usesPublicWeightBudget ? 165 : 24;
-	if (costs.reduce((sum, item) => sum + item.cost, weight) > limit) {
+	if (!Number.isFinite(weight) || weight <= 0 ||
+		(optional && costs.reduce((sum, x) => sum + (x.optional ? x.cost : 0), weight) > limit - restReserve[exchange]) ||
+		costs.reduce((sum, item) => sum + item.cost, weight) > limit) {
 		throw new BoardBudgetError("榜单请求预算已用完");
 	}
-	costs.push({ at: now, cost: weight });
+	const reservation = { at: now, cost: weight, optional };
+	costs.push(reservation);
 	requestCosts.set(key, costs);
+	return () => {
+		const active = requestCosts.get(key);
+		const index = active?.indexOf(reservation) ?? -1;
+		if (active && index >= 0) active.splice(index, 1);
+	};
 }
 
 async function fetchPublicJson(
@@ -358,12 +410,14 @@ async function fetchPublicJson(
 		return customFetchOverride(url, exchange, timeoutMs);
 	}
 	const history = group === "candles" || /funding-rate-history|fundingRate[?]|funding_rate[?]/.test(url);
-	reserveBoardBudget(exchange, history, weight);
+	const releaseReservation = reserveBoardBudget(exchange, history, weight);
 	// Only analysis may briefly wait, outside the trading request queue.
 	const deadline = performance.now() + (history ? 2200 : 0);
 	while (!exchangeRateLimiter.tryAcquireSparePublic(exchange, group, weight)) {
 		if (performance.now() >= deadline || isExchangeEndpointCoolingDown(group, exchange)) {
-			throw new BoardBudgetError("榜单等待空闲行情额度");
+			releaseReservation();
+			if (isExchangeEndpointCoolingDown(group, exchange)) throw new BoardThrottleError();
+			throw new BoardBudgetError("榜单等待空闲行情额度", "spare_wait");
 		}
 		await new Promise(resolve => setTimeout(resolve, 200));
 	}
@@ -379,6 +433,7 @@ async function fetchPublicJson(
 		if (response.status === 429 || response.status === 418) {
 			marketBoardRealtimeHub.markDegraded(exchange, `http_${response.status}`);
 			noteExchangeRateLimit(group, new Error(`HTTP ${response.status}`), exchange, trustHeaders ? response.headers : undefined);
+			throw new BoardThrottleError();
 		}
 		if (!response.ok) {
 			throw new Error(`${exchange} HTTP ${response.status}`);
@@ -390,6 +445,7 @@ async function fetchPublicJson(
 		if (exchange === "okx" && data && data.code !== undefined && String(data.code) !== "0") {
 			if (String(data.code) === "50011") {
 				noteExchangeRateLimit(group, new Error(`OKX ${data.code}`), "okx", response.headers);
+				throw new BoardThrottleError();
 			}
 			throw new Error(`OKX error ${data.code}: ${data.msg || ""}`);
 		}
@@ -411,6 +467,7 @@ async function cachedRead<T>(
 
 	const cooldown = failCooldownStore.get(key);
 	if (cooldown && now < cooldown.until) {
+		if (cooldown.issue === "upstream_limit") throw new BoardThrottleError();
 		throw new Error(cooldown.error);
 	}
 
@@ -429,8 +486,9 @@ async function cachedRead<T>(
 			return { value, fetchedAt, stale: false };
 		})
 		.catch((error) => {
+			if (error instanceof BoardBudgetError) throw error;
 			const msg = "行情暂不可用";
-			boundedSet(failCooldownStore, key, { until: Date.now() + FAILURE_COOLDOWN_MS, error: msg });
+			boundedSet(failCooldownStore, key, { until: Date.now() + FAILURE_COOLDOWN_MS, error: msg, issue: feedIssue(error) });
 			throw error;
 		})
 		.finally(() => {
@@ -456,13 +514,13 @@ async function fetchBinanceSnapshot(): Promise<RawVenueSnapshot> {
 			),
 			cachedRead("mb:binance:bookTicker", BINANCE_TICKER_TTL_MS, () =>
 				fetchPublicJson(`${BINANCE_PUBLIC_BASE}/fapi/v1/ticker/bookTicker`, "binance", "ticker", publicWeight("/fapi/v1/ticker/bookTicker"), 10_000, { trustRateLimitHeaders: false }),
-			).catch(() => ({ value: [] as any[], fetchedAt: 0, stale: true })),
+			).catch(error => ({ value: [] as any[], fetchedAt: 0, stale: true, issue: feedIssue(error) })),
 			cachedRead("mb:binance:premiumIndex", DERIVATIVE_TTL_MS, () =>
 				fetchPublicJson(`${BINANCE_PUBLIC_BASE}/fapi/v1/premiumIndex`, "binance", "ticker", publicWeight("/fapi/v1/premiumIndex")),
-			).catch(() => ({ value: [] as any[], fetchedAt: 0, stale: true })),
+			).catch(error => ({ value: [] as any[], fetchedAt: 0, stale: true, issue: feedIssue(error) })),
 			cachedRead("mb:binance:fundingInfo", META_TTL_MS * 2, () =>
 				fetchPublicJson(`${BINANCE_PUBLIC_BASE}/fapi/v1/fundingInfo`, "binance", "funding", 1),
-			).catch(() => ({ value: [] as any[], fetchedAt: 0, stale: true })),
+			).catch(error => ({ value: [] as any[], fetchedAt: 0, stale: true, issue: feedIssue(error) })),
 		]);
 
 		const now = Date.now();
@@ -526,6 +584,7 @@ async function fetchBinanceSnapshot(): Promise<RawVenueSnapshot> {
 		}
 
 		const rows: MarketBoardRow[] = [];
+		let expiredQuotes = false;
 		const tickers = Array.isArray(tickerRes.value) ? tickerRes.value : [];
 		// Yield between chunks so a full-market refresh cannot monopolize a turn.
 		for (let i = 0; i < tickers.length; i++) {
@@ -539,7 +598,11 @@ async function fetchBinanceSnapshot(): Promise<RawVenueSnapshot> {
 			const restObservedAt = eventTime(item.closeTime, tickerRes.fetchedAt);
 			const useWsTick = Boolean(wsOverlay?.observedAt && wsOverlay.observedAt > restObservedAt && recent(wsOverlay.observedAt, MAX_QUOTE_AGE_MS, now));
 			const observedAt = useWsTick ? wsOverlay!.observedAt! : restObservedAt;
-			if (!meta || !recent(observedAt, MAX_QUOTE_AGE_MS, now)) continue;
+			if (!meta) continue;
+			if (!recent(observedAt, MAX_QUOTE_AGE_MS, now)) {
+				expiredQuotes = true;
+				continue;
+			}
 
 			const price = (useWsTick && wsOverlay?.price != null ? wsOverlay.price : num(item.lastPrice)) ?? 0;
 			if (price <= 0) continue;
@@ -554,7 +617,7 @@ async function fetchBinanceSnapshot(): Promise<RawVenueSnapshot> {
 			const bookAt = useWsBook ? wsOverlay?.bookAt : book?.at;
 			const spreadBps = calcSpreadBps(bid, ask);
 			const prem = premiumMap.get(rawSym);
-			const useWsFunding = Boolean(wsOverlay?.fundingAt && wsOverlay.fundingAt > (prem?.at ?? 0) && recent(wsOverlay.fundingAt, MAX_FUNDING_AGE_MS, now));
+			const useWsFunding = Boolean(wsOverlay?.fundingAt && wsOverlay.fundingRate != null && wsOverlay.fundingAt > (prem?.at ?? 0) && recent(wsOverlay.fundingAt, MAX_FUNDING_AGE_MS, now));
 			const fundingAt = useWsFunding ? wsOverlay?.fundingAt : prem?.at;
 			const markPrice = useWsFunding && wsOverlay?.markPrice != null ? wsOverlay.markPrice : (prem?.mark ?? null);
 			const indexPrice = useWsFunding && wsOverlay?.indexPrice != null ? wsOverlay.indexPrice : (prem?.index ?? null);
@@ -672,20 +735,10 @@ async function fetchBinanceSnapshot(): Promise<RawVenueSnapshot> {
 			oiFetchedAt: null,
 			error: null,
 		};
+		attachIssue(health, expiredQuotes, bookRes, premiumRes, fundingInfoRes);
 		return publish({ exchange: "binance", rows, equities, health }, version);
 	} catch (error) {
-		const msg = "行情暂不可用";
-		const health: VenueFeedHealth = {
-			...venueHealthMap.binance,
-			ok: false,
-			stale: true,
-			symbolCount: 0,
-			coolingDown: isExchangeEndpointCoolingDown("ticker", "binance"),
-			error: msg,
-		};
-		normalized.delete("binance");
-		venueHealthMap.binance = health;
-		return { exchange: "binance", rows: [], health };
+		return failedSnapshot("binance", error);
 	}
 }
 
@@ -706,7 +759,7 @@ async function fetchOkxPublicPath(
 		try {
 			return await fetchPublicJson(`${base}${path}`, "okx", group, 1);
 		} catch (err) {
-			if (err instanceof BoardBudgetError || isExchangeEndpointCoolingDown(group, "okx")) throw err;
+			if (err instanceof BoardBudgetError || err instanceof BoardThrottleError || isExchangeEndpointCoolingDown(group, "okx")) throw err;
 			lastErr = err;
 		}
 	}
@@ -724,16 +777,16 @@ async function fetchOkxSnapshot(): Promise<RawVenueSnapshot> {
 			),
 			cachedRead("mb:okx:openInterest", DERIVATIVE_TTL_MS, () =>
 				fetchOkxPublicPath("/api/v5/public/open-interest?instType=SWAP", "openInterest"),
-			).catch(() => ({ value: { data: [] }, fetchedAt: 0, stale: true })),
+			).catch(error => ({ value: { data: [] }, fetchedAt: 0, stale: true, issue: feedIssue(error) })),
 			cachedRead("mb:okx:markPrice", DERIVATIVE_TTL_MS, () =>
 				fetchOkxPublicPath("/api/v5/public/mark-price?instType=SWAP", "ticker"),
-			).catch(() => ({ value: { data: [] }, fetchedAt: 0, stale: true })),
+			).catch(error => ({ value: { data: [] }, fetchedAt: 0, stale: true, issue: feedIssue(error) })),
 			cachedRead("mb:okx:fundingAll", DERIVATIVE_TTL_MS, () =>
 				fetchOkxPublicPath("/api/v5/public/funding-rate?instId=ANY", "funding"),
-			).catch(() => ({ value: { data: [] }, fetchedAt: 0, stale: true })),
+			).catch(error => ({ value: { data: [] }, fetchedAt: 0, stale: true, issue: feedIssue(error) })),
 			cachedRead("mb:okx:indexTickers", DERIVATIVE_TTL_MS, () =>
 				fetchOkxPublicPath("/api/v5/market/index-tickers?quoteCcy=USDT", "ticker"),
-			).catch(() => ({ value: { data: [] }, fetchedAt: 0, stale: true })),
+			).catch(error => ({ value: { data: [] }, fetchedAt: 0, stale: true, issue: feedIssue(error) })),
 		]);
 
 		const now = Date.now();
@@ -810,6 +863,7 @@ async function fetchOkxSnapshot(): Promise<RawVenueSnapshot> {
 		}
 
 		const rows: MarketBoardRow[] = [];
+		let expiredQuotes = false;
 		const tickers = Array.isArray(tickerRes.value?.data) ? tickerRes.value.data : [];
 		// Yield between chunks so a full-market refresh cannot monopolize a turn.
 		for (let i = 0; i < tickers.length; i++) {
@@ -822,7 +876,11 @@ async function fetchOkxSnapshot(): Promise<RawVenueSnapshot> {
 			const restObservedAt = eventTime(item.ts, tickerRes.fetchedAt);
 			const useWsTick = Boolean(wsOverlay?.observedAt && wsOverlay.observedAt > restObservedAt && recent(wsOverlay.observedAt, MAX_QUOTE_AGE_MS, now));
 			const observedAt = useWsTick ? wsOverlay!.observedAt! : restObservedAt;
-			if (!meta || !recent(observedAt, MAX_QUOTE_AGE_MS, now)) continue;
+			if (!meta) continue;
+			if (!recent(observedAt, MAX_QUOTE_AGE_MS, now)) {
+				expiredQuotes = true;
+				continue;
+			}
 			const base = normalizeBase(instId);
 			if (!base || !shouldIncludeInScannerUniverse(base)) continue;
 
@@ -833,7 +891,7 @@ async function fetchOkxSnapshot(): Promise<RawVenueSnapshot> {
 			const low24h = (useWsTick && wsOverlay?.low24h != null ? wsOverlay.low24h : num(item.low24h));
 			const priceChange24h = open24h && open24h > 0 ? ((price - open24h) / open24h) * 100 : 0;
 			const quoteVolume24h = quoteTurnover(item.volCcy24h, "base", price) ?? 0;
-			const useWsBook = Boolean(useWsTick && wsOverlay?.bid != null && wsOverlay?.ask != null && wsOverlay?.bookAt);
+			const useWsBook = Boolean(wsOverlay?.bookAt && wsOverlay.bookAt > restObservedAt && recent(wsOverlay.bookAt, MAX_QUOTE_AGE_MS, now));
 			const bid = useWsBook ? (wsOverlay?.bid ?? null) : num(item.bidPx);
 			const ask = useWsBook ? (wsOverlay?.ask ?? null) : num(item.askPx);
 			const bookAt = useWsBook ? wsOverlay!.bookAt! : restObservedAt;
@@ -939,20 +997,10 @@ async function fetchOkxSnapshot(): Promise<RawVenueSnapshot> {
 			oiFetchedAt: oiRes.fetchedAt || null,
 			error: null,
 		};
+		attachIssue(health, expiredQuotes, oiRes, markRes, fundingRes, indexRes);
 		return publish({ exchange: "okx", rows, health }, version, derivativesExpireAt);
 	} catch (error) {
-		const msg = "行情暂不可用";
-		const health: VenueFeedHealth = {
-			...venueHealthMap.okx,
-			ok: false,
-			stale: true,
-			symbolCount: 0,
-			coolingDown: isExchangeEndpointCoolingDown("ticker", "okx"),
-			error: msg,
-		};
-		normalized.delete("okx");
-		venueHealthMap.okx = health;
-		return { exchange: "okx", rows: [], health };
+		return failedSnapshot("okx", error);
 	}
 }
 
@@ -991,7 +1039,7 @@ async function fetchGateSnapshot(): Promise<RawVenueSnapshot> {
 		const clockRes = hasExpiredClock
 			? await cachedRead("mb:gate:fundingClock", 60_000, () =>
 				fetchPublicJson(`${baseUrl}/api/v4/futures/usdt/contracts`, "gate", "funding", 1),
-			).catch(() => ({ value: [] as any[], fetchedAt: 0, stale: true }))
+			).catch(error => ({ value: [] as any[], fetchedAt: 0, stale: true, issue: feedIssue(error) }))
 			: null;
 
 		const baseVersion = clockRes ? versionOf(contractsRes, tickersRes, clockRes) : versionOf(contractsRes, tickersRes);
@@ -1029,6 +1077,7 @@ async function fetchGateSnapshot(): Promise<RawVenueSnapshot> {
 		}
 
 		const rows: MarketBoardRow[] = [];
+		let expiredQuotes = false;
 		const tickers = Array.isArray(tickersRes.value) ? tickersRes.value : [];
 		// Yield between chunks so a full-market refresh cannot monopolize a turn.
 		for (let i = 0; i < tickers.length; i++) {
@@ -1041,7 +1090,11 @@ async function fetchGateSnapshot(): Promise<RawVenueSnapshot> {
 			const restObservedAt = eventTime(item.cur_time, tickersRes.fetchedAt);
 			const useWsTick = Boolean(wsOverlay?.observedAt && wsOverlay.observedAt > restObservedAt && recent(wsOverlay.observedAt, MAX_QUOTE_AGE_MS, now));
 			const observedAt = useWsTick ? wsOverlay!.observedAt! : restObservedAt;
-			if (!meta || !recent(observedAt, MAX_QUOTE_AGE_MS, now)) continue;
+			if (!meta) continue;
+			if (!recent(observedAt, MAX_QUOTE_AGE_MS, now)) {
+				expiredQuotes = true;
+				continue;
+			}
 			const base = normalizeBase(contract);
 			if (!base || !shouldIncludeInScannerUniverse(base)) continue;
 
@@ -1051,21 +1104,27 @@ async function fetchGateSnapshot(): Promise<RawVenueSnapshot> {
 			const low24h = (useWsTick && wsOverlay?.low24h != null ? wsOverlay.low24h : num(item.low_24h));
 			const priceChange24h = (useWsTick && wsOverlay?.priceChange24h != null ? wsOverlay.priceChange24h : num(item.change_percentage)) ?? 0;
 			const quoteVolume24h = (useWsTick && wsOverlay?.quoteVolume24h != null ? wsOverlay.quoteVolume24h : num(item.volume_24h_quote)) ?? 0;
-			const useWsBook = Boolean(wsOverlay?.bookAt && wsOverlay.bookAt > restObservedAt && recent(wsOverlay.bookAt, MAX_QUOTE_AGE_MS, now));
+			const wsBookAt = wsOverlay?.bookAt;
+			const useWsBook = wsBookAt != null && wsBookAt > restObservedAt && recent(wsBookAt, MAX_QUOTE_AGE_MS, now);
 			const bid = useWsBook ? (wsOverlay?.bid ?? null) : num(item.highest_bid);
 			const ask = useWsBook ? (wsOverlay?.ask ?? null) : num(item.lowest_ask);
-			const bookAt = useWsBook ? wsOverlay?.bookAt : observedAt;
+			const bookAt = useWsBook ? wsBookAt : restObservedAt;
+			const wsFundingAt = wsOverlay?.fundingAt;
+			const wsFundingRate = wsOverlay?.fundingRate;
+			const useWsFunding = wsFundingAt != null && wsFundingAt > restObservedAt &&
+				wsFundingRate != null && recent(wsFundingAt, MAX_FUNDING_AGE_MS, now);
+			const fundingAt = useWsFunding ? wsFundingAt : restObservedAt;
 			const spreadBps = calcSpreadBps(bid, ask);
 			// Dynamic Gate funding clock: test each candidate strictly against `> now` so stale WS never masks fresh REST clock!
 			const itemNextApplyRaw = num(item.funding_next_apply);
 			const itemNextMs = itemNextApplyRaw && itemNextApplyRaw > 0 ? (itemNextApplyRaw < 1e12 ? itemNextApplyRaw * 1000 : itemNextApplyRaw) : null;
-			const wsNextMs = useWsTick && wsOverlay?.nextFundingTimeMs && wsOverlay.nextFundingTimeMs > now ? wsOverlay.nextFundingTimeMs : null;
+			const wsNextMs = useWsFunding && wsOverlay?.nextFundingTimeMs && wsOverlay.nextFundingTimeMs > now ? wsOverlay.nextFundingTimeMs : null;
 			const nextFundingTimeMs = wsNextMs
 				?? (itemNextMs && itemNextMs > now ? itemNextMs : null)
 				?? (meta.nextFundingMs && meta.nextFundingMs > now ? meta.nextFundingMs : null);
-			const rawFundingRate = (useWsTick && wsOverlay?.fundingRate !== undefined ? wsOverlay.fundingRate : num(item.funding_rate));
+			const rawFundingRate = useWsFunding ? wsFundingRate : num(item.funding_rate);
 			// If Gate funding clock is expired/unavailable, invalidate funding rate & cashflow consistently with Binance/OKX (P1-4)
-			const fundingRate = nextFundingTimeMs !== null ? rawFundingRate : null;
+			const fundingRate = nextFundingTimeMs !== null && recent(fundingAt, MAX_FUNDING_AGE_MS, now) ? rawFundingRate : null;
 			const fundingIntervalHours = meta.intervalHours;
 			const { dailyPct, annualizedPct } = calcFundingNormalized(fundingRate, fundingIntervalHours);
 			const markPrice = (useWsTick && wsOverlay?.markPrice != null ? wsOverlay.markPrice : num(item.mark_price));
@@ -1131,7 +1190,7 @@ async function fetchGateSnapshot(): Promise<RawVenueSnapshot> {
 				freshness: {
 					quote: quoteFresh.state,
 					book: bookFresh.state,
-					funding: nextFundingTimeMs ? quoteFresh.state : "stale",
+					funding: fundingRate !== null ? classifyFieldFreshness(fundingAt, now, MAX_FUNDING_AGE_MS).state : "stale",
 					quoteAgeMs: quoteFresh.ageMs,
 				},
 				listedAtMs,
@@ -1140,7 +1199,7 @@ async function fetchGateSnapshot(): Promise<RawVenueSnapshot> {
 				tags: deriveRowTags({ listedDays, fundingRate, amplitude24hPct, spreadBps }),
 				observedAt,
 				bookAt,
-				fundingAt: observedAt,
+				fundingAt,
 			});
 		}
 
@@ -1157,20 +1216,10 @@ async function fetchGateSnapshot(): Promise<RawVenueSnapshot> {
 			oiFetchedAt: tickersRes.fetchedAt,
 			error: null,
 		};
+		attachIssue(health, expiredQuotes, ...(clockRes ? [clockRes] : []));
 		return publish({ exchange: "gate", rows, health }, version);
 	} catch (error) {
-		const msg = "行情暂不可用";
-		const health: VenueFeedHealth = {
-			...venueHealthMap.gate,
-			ok: false,
-			stale: true,
-			symbolCount: 0,
-			coolingDown: isExchangeEndpointCoolingDown("ticker", "gate"),
-			error: msg,
-		};
-		normalized.delete("gate");
-		venueHealthMap.gate = health;
-		return { exchange: "gate", rows: [], health };
+		return failedSnapshot("gate", error);
 	}
 }
 

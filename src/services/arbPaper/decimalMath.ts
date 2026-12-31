@@ -236,3 +236,17 @@ export function formatDecimal(d: Decimal, maxFrac?: number): string {
 export function decimalToNumber(d: Decimal): number {
 	return Number(formatDecimal(d));
 }
+
+/** Positive weighted average for display. Never multiply this rounded ratio
+ * back into quantity to recover cash flow. Keep the exact per-level sum. */
+export function averagePrice(notional: Decimal, quantity: Decimal): string | null {
+	if (quantity.value <= 0n) return null;
+	const { aVal, bVal } = alignDecimals(notional, quantity);
+	const scale = 48;
+	return formatDecimal({ value: (aVal * pow10(scale) + bVal / 2n) / bVal, scale });
+}
+
+export function takerFeeUsdt(notional: Decimal, feeBps: number): number {
+	const product = mulDec(notional, parseDecimal(Math.max(0, feeBps)));
+	return Number(decimalToNumber({ value: product.value, scale: product.scale + 4 }).toFixed(6));
+}

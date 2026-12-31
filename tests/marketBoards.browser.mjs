@@ -324,6 +324,11 @@ try {
             result: null,
             historicalReplay: {
               replayTier: 'R1',
+              effectiveWindow: { startMs: Date.UTC(2026, 11, 24, 12), endMs: Date.UTC(2026, 11, 30, 12) },
+              hourlyStress: {
+                earlyExtreme: { netPnlUsdt: 12.6, liquidation: false },
+                lateExtreme: { netPnlUsdt: -210, liquidation: true },
+              },
               tierDisclosure: 'R1 价格情景回放：R0 叠加同周期小时 K 线、独立各所保证金账户与压力冲击区间；小时 K 无法证明盘中次序、精确强平或盘口队列成交。',
               dataStatus: 'complete',
               executedInWorker: true,
@@ -463,7 +468,7 @@ try {
       });
     }
     if (url.pathname === '/api/market-boards/meta') {
-      return route.fulfill({ json: { success: true, activeExchange: 'binance', capabilities: mockCapabilities, venueHealth: mockHealth, presets: deletes ? [] : [preset] } });
+      return route.fulfill({ json: { success: true, sharedDashboardWorkspace: true, activeExchange: 'binance', capabilities: mockCapabilities, venueHealth: mockHealth, presets: deletes ? [] : [preset] } });
     }
     if (url.pathname === '/api/market-boards/presets/sample' && req.method() === 'DELETE') {
       deletes++;
@@ -664,6 +669,7 @@ try {
   await page.click('#boards-tab');
   await page.waitForSelector('#mb-table-body tr');
   assert.deepEqual(boardAssets, { js: 2, css: 2 });
+  assert.ok(await page.locator('#mb-workspace-note').isVisible());
   assert.deepEqual([...boardVersions], [await page.getAttribute('html', 'data-asset-version')]);
 
   // Never pass a public or stale quote to the account drawer.
@@ -716,6 +722,14 @@ try {
   assert.ok(explainCalls >= 2, 'Expanding row on active-covered cross leg must query observe + open explain');
   assert.match(await page.locator('.mb-detail-row').textContent(), /跨所策略未接入/);
   assert.match(await page.locator('.mb-detail-row').textContent(), /其余有向组合/);
+  // A focused detail can still display an older SSE frame. Its exact ID must
+  // never silently resolve to a new frame with the same candidate key.
+  await page.evaluate(() => {
+    const oldButton = document.querySelector('.mb-detail-row [data-mb-lock-alt]');
+    oldButton.dataset.altSel = 'sel_deadbeef00001111';
+    oldButton.click();
+  });
+  assert.deepEqual(await page.evaluate(() => window.MarketBoards.getState().basketEntries), []);
   await page.click('.mb-detail-row [data-mb-save-watch]');
   await page.waitForFunction(() => document.getElementById('mb-watch-count')?.textContent === '1');
   await page.click('.mb-detail-row [data-mb-register-row-manifest]');
@@ -995,9 +1009,13 @@ try {
   await page.waitForFunction(() => document.getElementById('mb-paper-arb-result')?.textContent?.includes('pr_mock_001'));
   // Exercise R1 Historical Replay from manifest card + verify en-US zero-CJK leak on replay result!
   await page.evaluate(() => { const d = document.getElementById('mb-registry-section'); if (d) d.open = true; });
-  if (await page.locator('[data-mb-run-replay][data-replay-tier="R1"]').count() > 0) {
+  {
     await page.click('[data-mb-run-replay][data-replay-tier="R1"]');
     await page.waitForFunction(() => document.getElementById('mb-research-run-result')?.textContent?.includes('R1'));
+    const replaySummary = await page.locator('#mb-research-run-result').innerText();
+    assert.match(replaySummary, /2026-12-24 12:00/);
+    assert.match(replaySummary, /-210 USDT/);
+    assert.match(replaySummary, /Late extreme/);
     const enReplayLeak = await page.evaluate(() => {
       const box = document.getElementById('mb-research-run-result');
       if (!box) return [];
@@ -1099,6 +1117,7 @@ try {
   await page.waitForFunction(() => document.querySelector('#mb-basket-counter').textContent.startsWith('0'));
   assert.equal(await page.locator('[data-mb-mode="cross_arb"]').isDisabled(), true);
   assert.equal(streams, streamCount);
+  Object.assign(mockHealth.binance, { stale: true, issue: 'spare_wait' });
   await page.reload({ waitUntil: 'domcontentloaded' });
   await page.evaluate(() => {
     document.body.removeAttribute('data-auth-locked');
@@ -1108,10 +1127,54 @@ try {
   await page.waitForSelector('#mb-table-body [data-mb-toggle="SUI"]');
   assert.equal(await page.inputValue('#mb-interval-select'), '0');
   assert.match(await page.locator('#mb-table-body').textContent(), /Semiconductors/);
+  assert.match(await page.locator('#mb-health-badges').textContent(), /Waiting for spare quota/);
   assert.deepEqual(await page.evaluate(() => ['个股', '宽基ETF'].map(key => window.QuantI18n.t(key))),
     ['Individual stock', 'Broad-market ETF']);
   assert.equal(streams, streamCount);
   assert.equal(analyzeCalls, 5);
+  // A successful HTTP reconciliation can still be financially incomplete.
+  let checks = 0;
+  await page.route(`${origin}/api/arb/**`, async route => {
+    const req = route.request();
+    const path = new URL(req.url()).pathname;
+    const pos = { positionId: 'fixture', economicSymbol: 'SOL', longExchange: 'binance', shortExchange: 'okx',
+      longConfirmedBaseQty: '0', shortConfirmedBaseQty: '0', positionStatus: 'FLAT_PENDING_ACCOUNTING', accountingStatus: 'PENDING_LATE_FILLS' };
+    if (path === '/api/arb/positions/fixture/reconcile') {
+      assert.deepEqual(req.postDataJSON(), { finalizeAccountingIfClean: true });
+      checks++;
+      if (checks === 4) return route.fulfill({ status: 404, json: { success: false, message: '套利组合不存在' } });
+      if (checks === 3) return route.fulfill({ json: { success: true, data: {
+        ...pos, positionStatus: 'CLOSED_RECONCILED', accountingStatus: 'RECONCILED',
+      } } });
+      return route.fulfill({ json: { success: true, coverage: 'partial', data: { ...pos,
+        accountingCoverage: { positions: true, orders: true, fills: true, fees: false, funding: false, conflictFree: true },
+      } } });
+    }
+    assert.equal(req.method(), 'GET');
+    return route.fulfill({ json: { success: true, data: path === '/api/arb/positions' ? [pos] : path === '/api/arb/status' ? { mode: 'testnet' } : [] } });
+  });
+  await page.evaluate(async () => {
+    window.arbToasts = [];
+    window.monitor.showToast = (title, message, tone) => window.arbToasts.push({ title, message, tone });
+    await window.ArbExecPanel.refresh();
+  });
+  for (const [locale, tone, match] of [
+    ['en-US', 'warning', /fees.*funding/i], ['zh-CN', 'warning', /手续费.*资金费/], ['zh-CN', 'success', /核清结案/],
+    ['en-US', 'error', /arbitrage position not found/i],
+  ]) {
+    await page.evaluate(next => {
+      const picker = document.querySelector('[data-language-picker]');
+      picker.value = next;
+      picker.dispatchEvent(new Event('change', { bubbles: true }));
+      document.querySelector('[data-arb-reconcile="fixture"]').click();
+    }, locale);
+    await page.waitForFunction(() => !window.QuantUI.ActionGuard.isBusy('arb:reconcile:fixture') && window.arbToasts.length);
+    const toast = await page.evaluate(() => window.arbToasts.pop());
+    assert.equal(toast.tone, tone, toast.message);
+    assert.match(toast.message, match);
+    if (locale === 'en-US') assert.doesNotMatch(toast.message, /[\u4e00-\u9fff]/);
+  }
+  assert.equal(checks, 4);
   assert.deepEqual(pageErrors, [], `Page errors: ${pageErrors.join('; ')}`);
   console.log('PASS marketBoards.browser.mjs (desktop + mobile + zh-CN/en-US + SSE + AI 2-stage report)');
 } finally {

@@ -152,8 +152,9 @@
         const direct = t(s);
         if (direct !== s) return direct;
         let m;
-        if ((m = s.match(/^未来 (\d+)H 已知结算净费率 ([+-]?[\d.]+) bps$/))) {
-            return t('未来 {h}H 已知结算净费率 {val} bps', { h: m[1], val: m[2] });
+        m = s.match(/^未来 (\d+)H (?:各腿下次预测|已知结算)净费率 ([+-]?[\d.]+) bps$/);
+        if (m) {
+            return t('未来 {h}H 各腿下次预测净费率 {val} bps', { h: m[1], val: m[2] });
         }
         if ((m = s.match(/^归一化日化费率差 ([+-]?[\d.]+)%$/))) {
             return t('归一化日化费率差 {val}%', { val: m[1] });
@@ -185,11 +186,13 @@
         if ((m = s.match(/^买一卖一点差 ([\d.]+) bps$/))) {
             return t('买一卖一点差 {sp} bps', { sp: m[1] });
         }
-        if ((m = s.match(/^第 (\d+) 次已知结算覆盖（后续曾回撤）$/))) {
-            return t('第 {n} 次已知结算覆盖（后续曾回撤）', { n: m[1] });
+        m = s.match(/^第 (\d+) 次(?:已知|预测)结算覆盖（后续曾回撤）$/);
+        if (m) {
+            return t('第 {n} 次预测结算覆盖（后续曾回撤）', { n: m[1] });
         }
-        if ((m = s.match(/^第 (\d+) 次已知结算覆盖$/))) {
-            return t('第 {n} 次已知结算覆盖', { n: m[1] });
+        m = s.match(/^第 (\d+) 次(?:已知|预测)结算覆盖$/);
+        if (m) {
+            return t('第 {n} 次预测结算覆盖', { n: m[1] });
         }
         if ((m = s.match(/^两所结算周期错配（(\d+)h \/ (\d+)h），存在单边先付垫资与费率反转风险$/))) {
             return t('两所结算周期错配（{a}h / {b}h），存在单边先付垫资与费率反转风险', { a: m[1], b: m[2] });
@@ -502,6 +505,8 @@
             state.activeExchange = data.activeExchange || state.activeExchange;
             state.capabilities = data.capabilities || state.capabilities;
             state.venueHealth = data.venueHealth || state.venueHealth;
+            const workspaceNote = document.getElementById('mb-workspace-note');
+            if (workspaceNote) workspaceNote.hidden = data.sharedDashboardWorkspace !== true;
             if (data.hub) state.hubDiag = data.hub;
             if (data.formulaMeta) state.formulaMeta = data.formulaMeta;
             state.presets = Array.isArray(data.presets) ? data.presets : [];
@@ -1043,7 +1048,8 @@
         const scenarioHtml = isCross && curated
             ? `<div class="mono text-dim" style="font-size:11px;">
                 ${esc(t('收敛 / 持平 / 扩大'))}: ${curated.nextWindowConvergenceNetBps ?? '--'} / ${curated.nextWindowFlatNetBps ?? '--'} / ${curated.nextWindowWidenNetBps ?? '--'} bps
-                · ${esc(t('未来8H已知费率'))}: ${curated.nextWindowFundingBps != null ? `${curated.nextWindowFundingBps >= 0 ? '+' : ''}${curated.nextWindowFundingBps}bps` : '--'}
+                · ${esc(t('未来8H各腿下次预测净费率'))}: ${curated.nextWindowFundingBps != null ? `${curated.nextWindowFundingBps >= 0 ? '+' : ''}${curated.nextWindowFundingBps}bps` : '--'}
+                ${curated.continuationFundingBps != null ? ` · ${esc(t('假设费率延续8H'))}: ${curated.continuationFundingBps >= 0 ? '+' : ''}${esc(curated.continuationFundingBps)}bps` : ''}
                 ${curated.breakEvenStatus ? ` · ${esc(translateCuratedText(curated.breakEvenStatus))}` : ''}
             </div>`
             : '';
@@ -1302,8 +1308,18 @@
             const statusTone = hr.dataStatus === 'complete' ? 'ok' : 'warn';
             const statusText = hr.dataStatus === 'complete' ? '历史数据完整' : '历史数据存在缺口';
             const tot = hr.totals || {};
+            const hourUTC = (ms) => Number.isFinite(ms) ? new Date(ms).toISOString().slice(0, 16).replace('T', ' ') : '--';
+            const spanUTC = (span) => `${hourUTC(span.startMs)} → ${hourUTC(span.endMs)} UTC`;
+            const stress = hr.hourlyStress;
+            const stressLabel = (point) => `${point.netPnlUsdt} USDT${point.liquidation ? ` · ${t('独立账户触发强平线')}` : ''}`;
+            const effectiveLine = hr.effectiveWindow
+                ? `<div class="mono text-dim">${esc(t('实际回放时段'))} · ${esc(spanUTC(hr.effectiveWindow))}</div>` : '';
+            const stressLine = stress?.earlyExtreme && stress?.lateExtreme ? `
+                <div class="text-dim">${esc(t('小时内极值顺序未知，以下为两种压力情景。'))}</div>
+                <div class="mono text-dim">${esc(t('小时初出现极值（主结果）'))} · ${esc(stressLabel(stress.earlyExtreme))}</div>
+                <div class="mono text-dim">${esc(t('小时末出现极值'))} · ${esc(stressLabel(stress.lateExtreme))}</div>` : '';
             const venueRows = (hr.venueMarginAccounts || []).map((v) =>
-                `<div class="mono text-dim" style="font-size:10.5px;">${esc(VENUE_NAME[v.exchange] || v.exchange)}: ${esc(t('期末权益'))} ${esc(v.finalEquityUsdt)} · ${esc(t('最大回撤'))} ${esc(v.maxDrawdownPct)}%${v.liquidationTriggered ? ` · <span style="color:var(--neon-red);">${esc(t('独立账户触发强平线'))}</span>` : ''}</div>`,
+                `<div class="mono text-dim" style="font-size:10.5px;">${esc(VENUE_NAME[v.exchange] || v.exchange)}: ${esc(t('期末权益'))} ${esc(v.finalEquityUsdt)} · ${esc(t('最大回撤'))} ${esc(v.maxDrawdownPct)}%${v.liquidationTriggered ? ` · <span style="color:var(--neon-red);">${esc(t('独立账户触发强平线'))} ${v.liquidationWindowMs ? esc(spanUTC(v.liquidationWindowMs)) : ''}</span>` : ''}</div>`,
             ).join('');
             const gapLine = Array.isArray(hr.gaps) && hr.gaps.length
                 ? `<div class="text-dim" style="font-size:10.5px; color:var(--neon-yellow);">${esc(t('数据缺口'))}: ${esc(hr.gaps.slice(0, 3).map((g) => translatePaperReasonCode(g)).join(' · '))}</div>`
@@ -1317,12 +1333,14 @@
                     <span class="mb-row-tag" data-tone="${statusTone}">${esc(t(statusText))}</span>
                 </div>
                 <div class="text-dim" style="font-size:10.5px; line-height:1.45;">${esc(t(hr.tierDisclosure || ''))}</div>
+                ${effectiveLine}
                 <div class="mono text-dim" style="font-size:10.5px;">
                     ${esc(t('净资金费'))}: ${esc(tot.netFundingUsdt ?? 0)} USDT ·
                     ${esc(t('价格损益'))}: ${esc(tot.pricePnlUsdt != null ? `${tot.pricePnlUsdt} USDT` : '--')} ·
                     ${esc(t('回放净收益'))}: ${esc(tot.netTotalPnlUsdt != null ? `${tot.netTotalPnlUsdt} USDT` : '--')}
                 </div>
                 ${sameMsLine}
+                ${stressLine}
                 <div class="text-dim" style="font-size:10.5px; font-weight:600;">${esc(t('各交易所独立保证金账户（不共享池）'))}</div>
                 ${venueRows || `<div class="text-dim" style="font-size:10.5px;">--</div>`}
                 ${gapLine}
@@ -1620,6 +1638,9 @@
             r3_no_actual_order_bill_records: '缺少实际成交/资金账单记录',
             kline_duplicate_conflict: '小时 K 线存在重复冲突记录',
             kline_clock_reversal: '小时 K 线响应存在时钟倒退',
+            kline_unaligned: '小时 K 线时间未对齐',
+            kline_unconfirmed: '小时 K 线尚未收盘',
+            empty_effective_window: '时段内没有完整的小时 K 线',
             funding_clock_reversal: '资金费率响应存在时钟倒退',
             no_replayable_legs_in_manifest: '清单中无可供历史回放的加密永续候选',
         };
@@ -2180,12 +2201,15 @@
             const venues = state.scope === 'cross' ? ['binance', 'okx', 'gate'] : [state.scope];
             const parts = venues.map((v) => {
                 const h = health[v];
-                const tone = !h || h.fetchedAt === null ? 'warn' : (h.ok && !h.stale ? 'ok' : (h.coolingDown ? 'error' : 'warn'));
-                const statusTxt = !h || h.fetchedAt === null
-                    ? t('待同步')
-                    : h.ok
-                        ? (h.stale ? `${h.symbolCount} · ${t('部分指标缺失')}` : `${h.symbolCount}`)
-                        : t('暂不可达');
+                const issue = {
+                    local_quota: '榜单额度已用完', spare_wait: '等待空闲额度', upstream_limit: '交易所限流中',
+                    expired_quotes: '行情过期', unavailable: '暂不可达',
+                }[h?.issue];
+                const tone = h?.coolingDown ? 'error' : h?.ok && !h.stale && !issue ? 'ok' : 'warn';
+                const statusTxt = issue ? [h.ok ? h.symbolCount : null, t(issue)].filter(v => v !== null).join(' · ')
+                    : !h || h.fetchedAt === null ? t('待同步')
+                    : !h.ok ? t('暂不可达')
+                    : h.stale ? `${h.symbolCount} · ${t('部分指标缺失')}` : String(h.symbolCount);
                 return `<span class="mb-meta-item" data-tone="${tone}"><span class="mb-meta-dot" aria-hidden="true"></span><span>${esc(VENUE_NAME[v] || v)} ${esc(statusTxt)}</span></span>`;
             });
             const caps = [];
@@ -2512,13 +2536,21 @@
 
     function findRowEntryForSymbol(sym, selectionId, candidateKey) {
         if (!state.snapshot) return null;
+        const matches = (r) => {
+            if (selectionId && r.selectionId !== selectionId) return false;
+            const key = r.candidateKey || (state.scope === 'cross'
+                ? `cross:${r.symbol}:${r.longExchange}->${r.shortExchange}:${state.board}`
+                : `single:${r.exchange}:${r.assetClass}:${r.contract || r.symbol}`);
+            return !candidateKey || candidateKey === key;
+        };
         if (state.scope === 'cross') {
             const rows = state.snapshot.crossRows || [];
             // First check alternate directed combinations if selectionId or candidateKey matches an alternate
             if (selectionId || candidateKey) {
                 for (const r of rows) {
                     const alts = r.curated?.alternateDirections || [];
-                    const alt = alts.find((a) => (selectionId && a.selectionId === selectionId) || (candidateKey && a.candidateKey === candidateKey));
+                    if (r.symbol !== sym) continue;
+                    const alt = alts.find(matches);
                     if (alt) {
                         return {
                             symbol: r.symbol,
@@ -2533,7 +2565,7 @@
                     }
                 }
             }
-            const row = (selectionId && rows.find((r) => r.selectionId === selectionId)) || rows.find((r) => r.symbol === sym);
+            const row = rows.find((r) => r.symbol === sym && matches(r));
             if (!row) return null;
             return {
                 symbol: row.symbol,
@@ -2547,7 +2579,7 @@
             };
         }
         const rows = state.snapshot.rows || [];
-        const row = (selectionId && rows.find((r) => r.selectionId === selectionId)) || rows.find((r) => r.symbol === sym);
+        const row = rows.find((r) => r.symbol === sym && matches(r));
         if (!row) return null;
         return {
             symbol: row.symbol,
@@ -2577,6 +2609,11 @@
             return;
         }
         const matched = findRowEntryForSymbol(sym, opts.selectionId, opts.candidateKey);
+        if (!opts.forceRemove && (opts.selectionId || opts.candidateKey) && !matched) {
+            showToast(t('AI 组合分析篮'), t('候选行情已更新，请核对方向后重新选择。'), 'warning');
+            renderBoardTable();
+            return;
+        }
         const nextEntry = matched || {
             symbol: sym,
             candidateKey: opts.candidateKey || null,
@@ -3105,7 +3142,9 @@
         if (quant) {
             if (quant.quantCoverage && Array.isArray(quant.quantCoverage.missingSymbols) && quant.quantCoverage.missingSymbols.length > 0) {
                 const cov = quant.quantCoverage;
-                const itemsText = cov.missingSymbols.map((m) => `${m.symbol}(${m.missingFields.join('/')})`).join(', ');
+                const labels = { price: t('现价'), atr14hPct: 'ATR14H', pairVolatility72hPct: t('双腿波动率'),
+                    fundingRate: t('资金费率'), fundingCrowdingZ: t('费率Z'), crossArbSummary: t('跨所组合') };
+                const itemsText = cov.missingSymbols.map((m) => `${m.symbol}(${m.missingFields.map(k => labels[k] || k).join('/')})`).join(', ');
                 const missingSet = new Set(cov.missingSymbols.map((m) => m.symbol));
                 const basketHasMissing = state.basketEntries.some((entry) => missingSet.has(entry.symbol));
                 const basketHasRemaining = state.basketEntries.some((entry) => !missingSet.has(entry.symbol));
@@ -3114,6 +3153,9 @@
                     <span>${esc(t('数据覆盖 {complete}/{total}，缺失项：{items}', { complete: cov.complete, total: cov.total, items: itemsText }))}</span>
                     ${canOneClickRecompute ? `<button type="button" class="mb-mini-btn" id="mb-remove-missing-recompute" data-readonly-exempt="1">${esc(t('移除缺项并重算'))}</button>` : ''}
                 </div>`;
+            }
+            if (quant.features?.some(f => f.pairVolatility72hPct !== undefined)) {
+                html += `<div class="mb-notice-banner">${esc(t('跨所相关性与平价权重使用双腿等名义的72小时收益差。缺少任一腿时不估算组合风险。'))}</div>`;
             }
             if (quant.holdingsOverlap?.coverage === 'unavailable' || quant.holdingsOverlap?.coverage === 'partial') {
                 html += `<div class="mb-notice-banner">${esc(t(quant.holdingsOverlap.coverage === 'partial'
@@ -3199,6 +3241,7 @@
                         <span>RSI4H ${f.rsi4h !== null ? f.rsi4h : '--'}</span>
                         <span>${esc(t('10D分位'))} ${f.rangePos10d !== null ? `${Math.round(f.rangePos10d * 100)}%` : '--'}</span>
                         <span>ATR14H ${f.atr14hPct !== null ? `${f.atr14hPct}%` : '--'}</span>
+                        ${f.pairVolatility72hPct != null ? `<span>${esc(t('双腿波动率'))} ${esc(f.pairVolatility72hPct)}%</span>` : ''}
                         <span>${esc(t('费率Z'))} ${f.fundingCrowdingZ !== null ? f.fundingCrowdingZ : '--'} ${f.fundingSamples ? esc(t('（{n} 期）', { n: f.fundingSamples })) : ''}</span>
                         ${crossInfo}
                     </div>

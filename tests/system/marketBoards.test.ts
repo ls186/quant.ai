@@ -106,6 +106,8 @@ function makeRow(overrides: Partial<MarketBoardRow> & { symbol: string; exchange
 		sparkline: overrides.sparkline ?? [price * 0.98, price * 0.99, price],
 		tags: overrides.tags ?? [],
 		observedAt: overrides.observedAt ?? Date.now(),
+		bookAt: overrides.bookAt,
+		fundingAt: overrides.fundingAt,
 	};
 }
 
@@ -740,13 +742,16 @@ async function run() {
 	}));
 
 	const stagesSeen: string[] = [];
+	// Gate SOL moves with BTC while the short leg stays flat. Identical
+	// returns on both venues would cancel rather than correlate with BTC.
+	const quietShort = makeHourlyCandles(now, 160, 190, 0, 0);
 	const report = await analyzeBoardPortfolio(
 		{ symbols: ["SOL", "HYPER"], scope: "cross", mode: "cross_arb", includeHoldings: true, includeMacro: false },
 		{
 			db,
 			activeExchange: "binance",
 			now: () => now,
-			candlesReader: async (_ex, sym) => candlesMap[sym] || [],
+			candlesReader: async (ex, sym) => ex === "okx" && sym === "SOL" ? quietShort : candlesMap[sym] || [],
 			fundingHistoryReader: async () => fundingHist,
 			onStage: (evt) => stagesSeen.push(evt.stage),
 			llmTransport: async () => ({
@@ -1206,6 +1211,24 @@ async function verifySelectionConsistencyM20(
 	assert.equal(pa.status, 200);
 	assert.equal(pb.status, 200);
 	assert.equal(concurrentCalls, 2, "two distinct principals must not share in-flight analysis jobs");
+	const aId = ((await pa.json()) as { report: { id: string } }).report.id;
+	const bId = ((await pb.json()) as { report: { id: string } }).report.id;
+	assert.notEqual(aId, bId);
+	const authA = { Authorization: "Bearer user-alpha" };
+	const authB = { Authorization: "Bearer user-beta" };
+	const aList = await multiPrincipalApp.request("/ai-reports", { headers: authA });
+	assert.deepEqual(((await aList.json()) as { reports: { id: string }[] }).reports.map(r => r.id), [aId]);
+	assert.equal((await multiPrincipalApp.request(`/ai-reports/${aId}`, { headers: authB })).status, 404);
+	assert.equal((await multiPrincipalApp.request(`/ai-reports/${aId}`, { headers: authB, method: "DELETE" })).status, 404);
+	assert.equal((await multiPrincipalApp.request(`/ai-reports/${aId}`, { headers: authA })).status, 200);
+	const scopedResearch = createBoardResearchRoutes(db, () => undefined, { activeExchange: "binance" });
+	const spoof = await scopedResearch.request("/manifests", {
+		method: "POST", headers: { ...authB, "Content-Type": "application/json" },
+		body: JSON.stringify({ scope: "cross", board: "cross_arb", mode: "cross_arb", reportId: aId }),
+	});
+	assert.equal(spoof.status, 422, "foreign report is indistinguishable from missing, even on manifest creation");
+	assert.equal((await multiPrincipalApp.request(`/ai-reports/${aId}`, { headers: authA, method: "DELETE" })).status, 200);
+	assert.equal((await multiPrincipalApp.request(`/ai-reports/${bId}`, { headers: authB })).status, 200);
 
 	const expiredRes = await routeApp.request("/selections/resolve", {
 		method: "POST",
@@ -1294,7 +1317,7 @@ async function verifyUsabilityM20Batch02(
 		(c) => (c.req.header("Authorization")?.startsWith("Bearer ") ? undefined : c.json({ success: false }, 401)),
 		{
 			activeExchange: "binance",
-			candlesReader: async (_ex, sym) => (sym === "SOL" ? candlesMap.SOL : []),
+			candlesReader: async (ex, sym) => sym !== "SOL" ? [] : ex === "binance" ? candlesMap.BTC : candlesMap.SOL,
 			fundingHistoryReader: async (_ex, sym) => (sym === "SOL" ? fundingHist : []),
 			llmTransport: async () => {
 				llmCalls++;
@@ -1993,7 +2016,7 @@ async function verifyLabHandoffAndForwardEvalBatch04(
 		binance: {
 			exchange: "binance",
 			rows: [
-				makeRow({ symbol: "SOL", exchange: "binance", price: 150, bid: 149.95, ask: 150.05, spreadBps: 6.6, observedAt: tEval }),
+				makeRow({ symbol: "SOL", exchange: "binance", price: 150, bid: 149.95, ask: 150.05, spreadBps: 6.6, observedAt: tEval, bookAt: tEval - 3000, nextFundingTimeMs: tEval + 60_000 }),
 				makeRow({ symbol: "GHOST", exchange: "binance", price: 10, bid: 9.99, ask: 10.01, spreadBps: 20, observedAt: tEval }),
 			],
 			health: { exchange: "binance", ok: true, stale: false, coolingDown: false, symbolCount: 2, fetchedAt: tEval, fundingFetchedAt: tEval, oiFetchedAt: null, error: null },
@@ -2049,7 +2072,12 @@ async function verifyLabHandoffAndForwardEvalBatch04(
 		}),
 	});
 	assert.equal(mfRes.status, 201);
-	const manifestId = ((await mfRes.json()) as any).manifest.manifestId;
+	const frozen = ((await mfRes.json()) as any).manifest;
+	const manifestId = frozen.manifestId;
+	assert.equal(frozen.candidates[0].observedAt, tEval - 3000, "frozen executable quote includes the age of its order book");
+	assert.equal(frozen.candidates[0].latestQuoteAt, tEval);
+	assert.equal(frozen.candidates[0].nextFundingTimeMs, tEval + 60_000);
+	assert.ok(frozen.dataAvailableAt >= tEval, "caller cannot backdate availability");
 
 	// Reject unknown researchRunType (400)
 	const badTypeRes = await researchApp.request("/runs", {
@@ -2085,7 +2113,7 @@ async function verifyLabHandoffAndForwardEvalBatch04(
 		selectedAt: tSelect,
 		dataAvailableAt: tSelect + 5_000,
 		candidates: [
-			{ symbol: "SOL", candidateKey: "single:binance:crypto_perp:SOL", selectionId: null, scope: "binance", board: "gainers", assetClass: "crypto_perp", role: "core_long", weightPct: 50, observedAt: tSelect, price: 150, bid: 149.95, ask: 150.05 },
+			{ symbol: "SOL", candidateKey: "single:binance:crypto_perp:SOL", selectionId: null, scope: "binance", board: "gainers", assetClass: "crypto_perp", role: "core_long", weightPct: 50, observedAt: tSelect, price: 150, bid: 149.95, ask: 150.05, nextFundingTimeMs: tEval + 3600000, fundingIntervalHours: 8 },
 			{ symbol: "GHOST", candidateKey: "single:binance:crypto_perp:GHOST", selectionId: null, scope: "binance", board: "gainers", assetClass: "crypto_perp", role: "core_long", weightPct: 50, observedAt: tSelect, price: 10, bid: 9.99, ask: 10.01 },
 		],
 		comparisonGroup: { rawTopSymbols: ["SOL", "GHOST"], curatedTopSymbols: ["SOL"] },
@@ -2161,12 +2189,52 @@ async function verifyLabHandoffAndForwardEvalBatch04(
 		okx: { ...liveVenues.okx, rows: [makeRow({ symbol: "SOL", exchange: "okx", price: 100, bid: 100, ask: 100, spreadBps: 0, observedAt: tEval })] },
 		gate: liveVenues.gate,
 	};
-	const crossFundedRun = await (await executeBoardResearchRun(
-		db,
-		{ principalKey: "manual-b04", manifestId: crossFundedMf.manifestId, researchRunType: "forward_eval", horizonsMinutes: [15] },
-		{ now: () => tEval, quoteReader: async () => ({ allVenues: flatExitVenues }) },
-	)).done;
-	const crossOut = crossFundedRun.result!.outcomes[0];
+	const fundedResult = async (fetcher: (url: string) => Promise<unknown>, mf = crossFundedMf) => {
+		const run = await executeBoardResearchRun(
+			db,
+			{ principalKey: "manual-b04", manifestId: mf.manifestId, researchRunType: "forward_eval", horizonsMinutes: [15] },
+			{ now: () => tEval, quoteReader: async () => ({ allVenues: flatExitVenues }), replayFetcher: fetcher, replayReserveBudget: () => true },
+		);
+		const { result } = await run.done;
+		assert.ok(result);
+		return result;
+	};
+	const okxRecord = (rate: number, markPrice?: number, fundingTime = settleTs) => ({
+		instId: "SOL-USDT-SWAP", fundingTime, fundingRate: "-0.0005", realizedRate: rate, markPrice,
+	});
+	const binanceRecord = { symbol: "SOLUSDT", fundingTime: settleTs, fundingRate: "0.001", markPrice: "100" };
+	const okxHistory = (...data: ReturnType<typeof okxRecord>[]) => ({ code: "0", data });
+	const crossed = await fundedResult(async (url) => url.includes("okx") ? okxHistory(okxRecord(0.001, 110)) : [binanceRecord]);
+	assert.equal(crossed.outcomes[0].netReturnBps, -13, "use realized rate and settlement mark even when the forecast has opposite sign");
+	for (const read of [
+		async () => { throw new Error("history unavailable"); },
+		async (url: string) => url.includes("okx") ? okxHistory(okxRecord(0.001)) : [binanceRecord],
+		async (url: string) => url.includes("okx") ? okxHistory() : [binanceRecord],
+	]) {
+		const missing = await fundedResult(read);
+		assert.equal(missing.outcomes[0].fundingCashflowCovered, false);
+		assert.equal(missing.outcomes[0].absMoveBps, 0);
+		assert.equal(missing.outcomes[0].netPnlUsdt, null);
+		assert.equal(missing.outcomes[0].netReturnBps, null);
+		assert.equal(missing.counts.evaluated, 0);
+		assert.equal(missing.coverageRate, 0);
+		assert.equal(missing.avgNetReturnBps, null);
+		assert.ok(missing.costSensitivity.every((p) => p.totalEvaluated === 0));
+	}
+	const newCross = (patch: Partial<typeof crossFundedMf.candidates[number]>) => registerImmutableManifest(db, {
+		...crossFundedMf, principalKey: "manual-b04", candidates: [{ ...crossFundedMf.candidates[0], ...patch }],
+	}, tSelect);
+	const asyncMf = await newCross({ longNextFundingTimeMs: settleTs + 60_000 });
+	const asyncFunding = await fundedResult(async (url) => url.includes("okx")
+		? okxHistory(okxRecord(0.001, 110, settleTs + 60_000)) : [binanceRecord], asyncMf);
+	assert.equal(asyncFunding.outcomes[0].netReturnBps, -13);
+	const intervalMf = await newCross({ longIntervalHours: 0.1 });
+	const asForecast = async (url: string) => url.includes("okx") ? okxHistory(okxRecord(-0.0005, 100)) : [binanceRecord];
+	assert.equal((await fundedResult(asForecast, intervalMf)).outcomes[0].netReturnBps, null, "second expected settlement missing");
+	for (const patch of [{ observedAt: tSelect - 3_600_000 }, { longAsk: null }, { shortBid: null }]) {
+		assert.equal((await fundedResult(asForecast, await newCross(patch))).counts.untradable, 1);
+	}
+	const crossOut = (await fundedResult(asForecast)).outcomes[0];
 	assert.equal(crossOut.status, "evaluated");
 	assert.equal(crossOut.fundingCashflowCovered, true, "single known funding settlement inside window must be covered");
 	// Price PnL = 0, discrete funding = +0.50 (long) + 1.00 (short) = +1.50 USDT (+15 bps), 4-leg fee @3bps = -1.20 USDT -> net = +0.30 USDT (+3 bps)

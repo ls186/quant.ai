@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { Client } from "@libsql/client";
+import { ensureBoardResearchStorage } from "./boardSchema";
+export { ensureBoardResearchStorage } from "./boardSchema";
 import { MAX_QUOTE_AGE_MS } from "./publicFeeds";
 import type {
 	BoardAlertEvent,
@@ -23,120 +25,8 @@ import type {
 const MAX_WATCHLIST_PER_PRINCIPAL = 50;
 const MAX_ALERT_EVENTS_PER_PRINCIPAL = 120;
 const MAX_OBSERVATIONS_RETENTION = 500;
+const MAX_RECENT_MANIFESTS = 200;
 
-const initializedDbs = new WeakMap<object, Promise<void>>();
-
-/**
- * Independent research & watchlist tables prefixed `board_research_*`.
- * Strictly isolated from live trading ledger (`positions`, `trades`, `orders`, `ai_decisions`).
- */
-export function ensureBoardResearchStorage(db: Pick<Client, "execute">): Promise<void> {
-	const cached = initializedDbs.get(db);
-	if (cached) return cached;
-	const init = (async () => {
-		await db.execute(`
-			CREATE TABLE IF NOT EXISTS board_research_observations (
-				observation_id TEXT PRIMARY KEY,
-				principal_key TEXT NOT NULL,
-				environment TEXT NOT NULL,
-				scope TEXT NOT NULL,
-				board TEXT NOT NULL,
-				view_mode TEXT NOT NULL,
-				rule_version TEXT NOT NULL,
-				bucket_minute INTEGER NOT NULL,
-				observed_at INTEGER NOT NULL,
-				data_available_at INTEGER NOT NULL,
-				candidate_count INTEGER NOT NULL,
-				top_candidates_json TEXT NOT NULL,
-				gaps_json TEXT NOT NULL,
-				created_at TEXT NOT NULL
-			)
-		`);
-		await db.execute(`
-			CREATE UNIQUE INDEX IF NOT EXISTS idx_bro_dedup
-			ON board_research_observations (principal_key, environment, scope, board, view_mode, rule_version, bucket_minute)
-		`);
-		await db.execute(`
-			CREATE TABLE IF NOT EXISTS board_research_manifests (
-				manifest_id TEXT PRIMARY KEY,
-				parent_manifest_id TEXT,
-				principal_key TEXT NOT NULL,
-				environment TEXT NOT NULL,
-				scope TEXT NOT NULL,
-				board TEXT NOT NULL,
-				view_mode TEXT NOT NULL,
-				mode TEXT NOT NULL,
-				asset_class TEXT NOT NULL,
-				rule_version TEXT NOT NULL,
-				algorithm_version TEXT NOT NULL,
-				model_version TEXT,
-				report_id TEXT,
-				selected_at INTEGER NOT NULL,
-				data_available_at INTEGER NOT NULL,
-				quant_ready_at INTEGER,
-				ai_ready_at INTEGER,
-				first_tradable_at INTEGER,
-				payload_json TEXT NOT NULL,
-				created_at TEXT NOT NULL
-			)
-		`);
-		await db.execute(`
-			CREATE INDEX IF NOT EXISTS idx_brm_principal_created
-			ON board_research_manifests (principal_key, created_at DESC)
-		`);
-		await db.execute(`
-			CREATE TABLE IF NOT EXISTS board_research_watchlist (
-				id TEXT PRIMARY KEY,
-				principal_key TEXT NOT NULL,
-				candidate_key TEXT NOT NULL,
-				symbol TEXT NOT NULL,
-				scope TEXT NOT NULL,
-				board TEXT NOT NULL,
-				asset_class TEXT NOT NULL,
-				long_exchange TEXT,
-				short_exchange TEXT,
-				rule_version TEXT NOT NULL,
-				condition_json TEXT,
-				enabled INTEGER NOT NULL DEFAULT 1,
-				runtime_json TEXT NOT NULL,
-				notes TEXT NOT NULL DEFAULT '',
-				created_at TEXT NOT NULL,
-				updated_at TEXT NOT NULL
-			)
-		`);
-		await db.execute(`
-			CREATE UNIQUE INDEX IF NOT EXISTS idx_brw_principal_cand
-			ON board_research_watchlist (principal_key, candidate_key)
-		`);
-		await db.execute(`
-			CREATE TABLE IF NOT EXISTS board_research_alert_events (
-				id TEXT PRIMARY KEY,
-				watchlist_id TEXT NOT NULL,
-				principal_key TEXT NOT NULL,
-				candidate_key TEXT NOT NULL,
-				symbol TEXT NOT NULL,
-				rule_version TEXT NOT NULL,
-				direction TEXT NOT NULL,
-				metric TEXT NOT NULL,
-				metric_value REAL NOT NULL,
-				threshold_value REAL NOT NULL,
-				status TEXT NOT NULL DEFAULT 'active',
-				triggered_at TEXT NOT NULL,
-				reviewed_at TEXT,
-				review_note TEXT
-			)
-		`);
-		await db.execute(`
-			CREATE INDEX IF NOT EXISTS idx_brae_principal_triggered
-			ON board_research_alert_events (principal_key, triggered_at DESC)
-		`);
-	})().catch((err) => {
-		initializedDbs.delete(db);
-		throw err;
-	});
-	initializedDbs.set(db, init);
-	return init;
-}
 
 // ============================================================================
 // IMMUTABLE RESEARCH MANIFESTS (M3.1a)
@@ -198,6 +88,9 @@ export async function registerImmutableManifest(
 		role: c.role ? String(c.role).slice(0, 32) : null,
 		weightPct: numOrNull(c.weightPct),
 		observedAt: numOrNull(c.observedAt),
+		latestQuoteAt: numOrNull(c.latestQuoteAt) ?? numOrNull(c.observedAt),
+		nextFundingTimeMs: numOrNull(c.nextFundingTimeMs),
+		fundingIntervalHours: numOrNull(c.fundingIntervalHours),
 		price: numOrNull(c.price),
 		bid: numOrNull(c.bid),
 		ask: numOrNull(c.ask),
@@ -295,6 +188,17 @@ export async function registerImmutableManifest(
 		],
 	});
 
+	// Keep immutable source evidence for every retained run, including running jobs.
+	await db.execute({
+		sql: `DELETE FROM board_research_manifests
+			WHERE principal_key = ? AND manifest_id IN (
+				SELECT manifest_id FROM board_research_manifests WHERE principal_key = ?
+				ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET ?
+			) AND manifest_id NOT IN (
+				SELECT manifest_id FROM board_research_runs WHERE principal_key = ?
+			)`,
+		args: [input.principalKey, input.principalKey, MAX_RECENT_MANIFESTS, input.principalKey],
+	});
 	return manifest;
 }
 

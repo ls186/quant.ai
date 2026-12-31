@@ -261,6 +261,19 @@
             missing_sizing_input_for_dispatch: '缺少自动下单对齐参数',
             auto_new_risk_not_authorized: '尚未完成第三级恢复授权（自动新增风险未开放）',
             dispatch_failed: '自动开仓下发失败',
+            repreview_required: '服务端合约规则、账户或盘口已变化，请重新试算',
+            server_sizing_unavailable: '缺少有效的服务端合约、账户或深度数据，禁止新增风险',
+            invalid_plan_request: '执行计划只接受标的、双腿交易所和单腿预算',
+            invalid_risk_cap: '隔离风险限额无效，禁止新增风险',
+            daily_loss_unavailable: '当日损失读数不可用，禁止新增风险',
+            invalid_reconciliation_window: '核账时间范围无效',
+            position_not_found: '套利组合不存在',
+            first_leg_intent_missing: '无法核实首腿委托记录',
+            invalid_fill_evidence: '成交记录无效，等待核验',
+            invalid_bill_evidence: '资金费账单无效，等待核验',
+            invalid_order_evidence: '交易所订单回报无效，等待核验',
+            invalid_query_evidence: '交易所订单回报无效，等待核验',
+            hedge_not_authorized: '首腿成交或风控条件未通过核验，第二腿未发送',
         };
         if (map[s]) return t(map[s]);
         if (s.startsWith('non_official_testnet_endpoint:')) return t('非官方测试网交易端点');
@@ -347,8 +360,10 @@
                 statusBox.innerHTML = `<div style="color:var(--neon-red); font-size:12px;">${esc(t(state.error))}</div>`;
             } else if (s) {
                 const mm = MODE_META[s.mode] || MODE_META.off;
-                const haltTone = s.halt?.halted ? 'error' : 'ok';
-                const haltText = s.halt?.halted ? '熔断冻结（禁增险 · 保留减险与核账）' : '运行正常（受限额约束）';
+                const lossUnavailable = s.dailyLossUsdt === null;
+                const haltTone = s.halt?.halted ? 'error' : lossUnavailable ? 'warn' : 'ok';
+                const haltText = s.halt?.halted ? '熔断冻结（禁增险 · 保留减险与核账）'
+                    : lossUnavailable ? '当日损失读数不可用，禁止新增风险' : '运行正常（受限额约束）';
                 const lim = s.riskLimits || {};
                 statusBox.innerHTML = `
                     <div class="arb-status-grid">
@@ -730,7 +745,21 @@
                     body: JSON.stringify({ finalizeAccountingIfClean: true }),
                 });
                 const data = await resp.json().catch(() => ({}));
-                showToast(t('查证对账'), data.success ? t('已完成查证对账') : t(data.message || '对账失败'), data.success ? 'success' : 'error');
+                const pos = data.data;
+                if (!resp.ok || !data.success || !pos) {
+                    showToast(t('查证对账'), t(data.message || '对账失败'), 'error');
+                } else if (pos.accountingStatus === 'RECONCILED' && ['CLOSED_RECONCILED', 'CANCELLED_VERIFIED'].includes(pos.positionStatus)) {
+                    showToast(t('查证对账'), t(POS_STATUS_META[pos.positionStatus].text), 'success');
+                } else {
+                    const labels = {
+                        positions: '仓位归零核验', orders: '挂单清零核验', fills: '成交记录覆盖',
+                        fees: '手续费核验', funding: '资金费结清核验', conflictFree: '账单冲突复核',
+                    };
+                    const gaps = Object.keys(labels).filter(k => pos.accountingCoverage?.[k] === false).map(k => t(labels[k]));
+                    const status = POS_STATUS_META[pos.positionStatus] || POS_STATUS_META.RECONCILING_UNKNOWN;
+                    const message = pos.positionStatus === 'CLOSED_RECONCILED' ? t('等待迟到账单') : t(status.text);
+                    showToast(t('查证对账'), [message, ...gaps].join(' · '), gaps.length || status.tone !== 'ok' ? 'warning' : 'info');
+                }
                 await refresh();
             });
         }

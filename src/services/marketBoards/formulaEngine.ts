@@ -17,7 +17,8 @@ export const FORMULA_MAX_LENGTH = 256;
 export const FORMULA_MAX_NODES = 64;
 export const FORMULA_MAX_DEPTH = 8;
 export const FORMULA_MAX_CONSTANTS = 16;
-export const FORMULA_MAX_CANDIDATES = 500;
+// Up to six directions for each underlying. Never silently rank a prefix.
+export const FORMULA_MAX_CANDIDATES = 12_000;
 export const FORMULA_COMPILE_CACHE_MAX = 128;
 
 export const SINGLE_FORMULA_FIELDS = Object.freeze([
@@ -547,7 +548,10 @@ export function evaluateFormulaOnUniverse<T>(
 	scope: "single" | "cross",
 	config: FormulaRankingInput,
 ): FormulaEvaluationResult<T> {
-	const bounded = items.slice(0, FORMULA_MAX_CANDIDATES);
+	if (items.length > FORMULA_MAX_CANDIDATES) {
+		throw new FormulaValidationError("universe_too_large", "候选数量超过计算上限，请缩小筛选范围");
+	}
+	const bounded = items;
 	const total = bounded.length;
 	const missingPolicy = config.missingPolicy === "bottom" ? "bottom" : "exclude";
 	const dir = config.sortDir === "asc" ? 1 : -1;

@@ -226,7 +226,18 @@ export interface ArbLegIntentRecord {
 	updatedAt: string;
 }
 
+export interface ArbAccountingCoverage {
+	positions: boolean;
+	orders: boolean;
+	fills: boolean;
+	fees: boolean;
+	funding: boolean;
+	conflictFree: boolean;
+}
+
 export interface ArbPositionRecord {
+	/** Evidence observed in this reconciliation only. Never reused across attempts. */
+	accountingCoverage?: ArbAccountingCoverage;
 	positionId: string;
 	environment: ArbExecMode;
 	economicSymbol: string;

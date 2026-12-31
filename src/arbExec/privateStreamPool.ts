@@ -131,7 +131,7 @@ export class ArbPrivateStreamPool {
 		}
 		const now = this.nowFn();
 		const dedupKey = event.exchangeFillId
-			? `${event.category}:fill:${event.exchangeFillId}`
+			? `${event.category}:fill:${event.contractId ?? ""}:${event.exchangeFillId}`
 			: `${event.category}:${event.eventId}`;
 
 		if (slot.seenEventIds.has(dedupKey)) {

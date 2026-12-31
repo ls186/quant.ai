@@ -19,6 +19,8 @@ import {
 	ceilToStep,
 	cmpDec,
 	type Decimal,
+	averagePrice,
+	takerFeeUsdt,
 	decimalToNumber,
 	divCeilBigInt,
 	divDecCeilInt,
@@ -359,12 +361,13 @@ function walkDepthForQty(
 	limitPrice: Decimal,
 	side: "BUY" | "SELL",
 	targetBaseQty: Decimal,
-): DepthWalkSummary {
+): DepthWalkSummary & { notional: Decimal } {
 	const { totalBase, levelsWithinLimit } = sumDepthWithinLimit(levels, limitPrice, side);
 	if (targetBaseQty.value <= 0n) {
 		return {
 			availableBaseQty: formatDecimal(totalBase),
 			filledBaseQty: "0",
+			notional: parseDecimal(0),
 			levelsWithinLimit,
 			levelsUsed: 0,
 			vwapPrice: null,
@@ -389,17 +392,24 @@ function walkDepthForQty(
 			worstFillPrice = lv.price;
 		}
 	}
-	const fullyCovered = remaining.value === 0n && filled.value === targetBaseQty.value;
-	const vwapNum = filled.value > 0n ? decimalToNumber(notional) / decimalToNumber(filled) : null;
+	const fullyCovered = remaining.value === 0n && cmpDec(filled, targetBaseQty) === 0;
 	return {
+		notional,
 		availableBaseQty: formatDecimal(totalBase),
 		filledBaseQty: formatDecimal(filled),
 		levelsWithinLimit,
 		levelsUsed,
-		vwapPrice: vwapNum !== null && Number.isFinite(vwapNum) ? vwapNum.toFixed(8).replace(/\.?0+$/, "") : null,
+		vwapPrice: averagePrice(notional, filled),
 		worstFillPrice: worstFillPrice ? formatDecimal(worstFillPrice) : null,
 		fullyCovered,
 	};
+}
+
+export function paperDepthNotional(input: SizingAlignInput, leg: LegAlignmentResult, quantity: Decimal): Decimal {
+	const levels = leg.side === "BUY"
+		? normalizeLevels(input.longAsks, input.longSpec, "asks")
+		: normalizeLevels(input.shortBids, input.shortSpec, "bids");
+	return walkDepthForQty(levels, parseDecimal(leg.protectiveLimitPrice), leg.side, quantity).notional;
 }
 
 interface LegConstraintBounds {
@@ -673,11 +683,10 @@ function buildLegResult(
 ): LegAlignmentResult {
 	const nativeQty = mulDecInt(bounds.qtyStep, steps);
 	const baseQty = mulDecInt(bounds.baseStep, steps);
-	const depth = walkDepthForQty(levels, bounds.protectiveLimitPrice, side, baseQty);
+	const { notional, ...depth } = walkDepthForQty(levels, bounds.protectiveLimitPrice, side, baseQty);
 	const budgetNotionalUsdt = Number(decimalToNumber(mulDec(baseQty, bounds.budgetPrice)).toFixed(6));
-	const vwapNum = depth.vwapPrice ? Number(depth.vwapPrice) : decimalToNumber(bounds.budgetPrice);
-	const estimatedNotionalUsdt = Number((decimalToNumber(baseQty) * vwapNum).toFixed(6));
-	const estimatedFeeUsdt = Number((estimatedNotionalUsdt * Math.max(0, spec.takerFeeBps) / 10000).toFixed(6));
+	const estimatedNotionalUsdt = Number(decimalToNumber(notional).toFixed(6));
+	const estimatedFeeUsdt = takerFeeUsdt(notional, spec.takerFeeBps);
 	const requiredInitialMarginUsdt = Number((budgetNotionalUsdt / spec.leverage).toFixed(6));
 	const maintenanceMarginUsdt = Number((budgetNotionalUsdt * Math.max(0, spec.maintenanceMarginRate)).toFixed(6));
 	const availNum = decimalToNumber(bounds.effectiveAvailableMargin);
@@ -718,6 +727,34 @@ function buildLegResult(
 			maxSteps: bounds.maxSteps.toString(),
 		},
 	};
+}
+
+/** After a terminal long fill, re-evaluate only the unsubmitted short leg.
+ * Never increase authorized steps or round a hedge above the verified long quantity. */
+export function sizeConfirmedHedge(
+	input: SizingAlignInput, approved: LegAlignmentResult, confirmedLong: string, conservativeRefPrice: string,
+) {
+	const qty = parseDecimal(confirmedLong);
+	if (qty.value <= 0n || !input.residualLimits) return null;
+	const levels = normalizeLevels(input.shortBids, input.shortSpec, "bids");
+	const bounds = computeLegBounds(
+		input.shortSpec, "SELL", levels, parseDecimal(input.targetNotionalUsdt), input.slippageBps,
+		input.shortConservativeUpperPrice == null ? null : parseDecimal(input.shortConservativeUpperPrice),
+		input.shortUpperBufferBps ?? Math.max(input.slippageBps * 2, 100),
+		input.shortBestAsk == null ? null : parseDecimal(input.shortBestAsk),
+		input.shortMarkPrice == null ? null : parseDecimal(input.shortMarkPrice), "short",
+	);
+	if (bounds.blockingReasons.length || bounds.baseStep.value <= 0n ||
+		cmpDec(bounds.protectiveLimitPrice, parseDecimal(approved.protectiveLimitPrice)) !== 0 ||
+		cmpDec(bounds.budgetPrice, parseDecimal(approved.budgetPrice)) > 0) return null;
+	let steps = divDecFloorInt(qty, bounds.baseStep);
+	if (steps > BigInt(approved.integerSteps)) steps = BigInt(approved.integerSteps);
+	if (steps > bounds.maxSteps) steps = bounds.maxSteps;
+	if (steps < bounds.minSteps || steps <= 0n) return null;
+	const base = mulDecInt(bounds.baseStep, steps);
+	const residual = evaluateResidualLimits(qty, base, maxDec(bounds.budgetPrice, parseDecimal(conservativeRefPrice)), input.residualLimits);
+	if (!residual.passed) return null;
+	return { base: formatDecimal(base), native: formatDecimal(mulDecInt(bounds.qtyStep, steps)) };
 }
 
 /**

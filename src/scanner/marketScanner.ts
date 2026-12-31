@@ -2175,8 +2175,14 @@ export function peekExistingScannerSeries(
 	// Board feeds always read public MAINNET quotes: never mix testnet scanner prices into mainnet boards!
 	const envPrefix = targetEx.toUpperCase();
 	const usingTestnet = process.env[`${envPrefix}_USE_TESTNET`] === "true" || (targetEx === "okx" && process.env.OKX_DEMO === "true");
-	const scannerForcedMainnet = process.env.SCANNER_USE_MAINNET === "true";
-	if (usingTestnet && !scannerForcedMainnet) return null;
+	// A stale discovery lease or invalid source must not block the board's own
+	// public feed, or import data from the execution network by mistake.
+	try {
+		if (!scannerUsesMainnet() && usingTestnet) return null;
+		if (sharedDiscovery() && !sharedFeeds.current()) return null;
+	} catch {
+		return null;
+	}
 	const aggregator = sharedDiscovery() ? sharedFeeds.aggregator : scannerInstance?.getDataAggregator();
 	if (!aggregator) return null;
 	return aggregator.readImmutableSeriesSnapshot(symbol, maxAgeMs, now);

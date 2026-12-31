@@ -320,6 +320,9 @@ interface ActiveVenueSockets {
 	primary?: BoardWsSocketLike;
 	publicHotspot?: BoardWsSocketLike;
 	subscribedHotspots: string[];
+	pending?: Map<string, number>;
+	retryAt?: number;
+	publicRetryAt?: number;
 }
 
 /**
@@ -368,6 +371,7 @@ export class MarketBoardRealtimeHub {
 	private readonly idleReleaseMs: number;
 	private onTeardownHook: (() => void) | null = null;
 	private wsFactory: BoardWsFactory | null = null;
+	private controlId = 0;
 
 	constructor(opts?: {
 		idleReleaseMs?: number;
@@ -437,10 +441,41 @@ export class MarketBoardRealtimeHub {
 		return () => this.releaseLease(leaseId);
 	}
 
+	private resetSubscription(exchange: MarketBoardExchange): void {
+		const slot = this.sockets[exchange];
+		const sock = slot.primary;
+		slot.primary = undefined;
+		slot.subscribedHotspots = [];
+		slot.pending?.clear();
+		slot.retryAt = Date.now() + 10_000;
+		try { sock?.close(); } catch {}
+		this.markDegraded(exchange, "ws_subscribe_failed");
+	}
+
+	private confirmSubscription(exchange: MarketBoardExchange, payload: unknown): void {
+		const pending = this.sockets[exchange].pending;
+		const ack = typeof payload === "string" ? safeJson(payload) : payload;
+		if (!pending || !ack || typeof ack !== "object") return;
+		const msg = ack as Record<string, unknown>;
+		const arg = msg.arg as Record<string, unknown> | undefined;
+		const channel = arg?.channel ?? msg.channel;
+		const id = arg?.instId ?? msg.id;
+		if (pending.delete([msg.event, channel, id].join(":")) && !pending.size) {
+			this.clearDegraded(exchange, "ws_subscribe_failed");
+		}
+	}
+
 	private ensureVenueTransport(exchange: MarketBoardExchange): void {
 		const factory = this.resolveWsFactory();
 		if (!factory || !this.hasActiveLease(exchange)) return;
 		const slot = this.sockets[exchange];
+		if (slot.retryAt && slot.retryAt > Date.now()) return;
+		// Check acknowledgments on demand, without a timer per contract.
+		const first = slot.pending?.values().next().value;
+		if (first !== undefined && Date.now() - first >= 10_000) {
+			this.resetSubscription(exchange);
+			return;
+		}
 		if (!slot.primary) {
 			const url = exchange === "binance"
 				? BINANCE_MARKET_WS_URL
@@ -453,6 +488,8 @@ export class MarketBoardRealtimeHub {
 				sock.addEventListener("open", () => {
 					if (this.sockets[exchange].primary !== sock) return;
 					this.clearDegraded(exchange, "ws_disconnected");
+					this.clearDegraded(exchange, "ws_connect_failed");
+					this.clearDegraded(exchange, "ws_error");
 					if (exchange === "okx" || exchange === "gate") {
 						this.syncHotspotSubscriptions(exchange);
 					}
@@ -462,13 +499,10 @@ export class MarketBoardRealtimeHub {
 					const payload = typeof ev?.data === "string" ? ev.data : ev;
 					if (exchange === "binance") {
 						this.ingestWsPatches(decodeBinanceBoardWsMessage(payload));
-					} else if (exchange === "okx") {
-						const dec = decodeOkxBoardWsMessage(payload);
-						if (dec.error) this.markDegraded("okx", `ws_${dec.error}`);
-						if (dec.patches.length) this.ingestWsPatches(dec.patches);
 					} else {
-						const dec = decodeGateBoardWsMessage(payload);
-						if (dec.error) this.markDegraded("gate", `ws_${dec.error}`);
+						const dec = exchange === "okx" ? decodeOkxBoardWsMessage(payload) : decodeGateBoardWsMessage(payload);
+						if (dec.error) return this.resetSubscription(exchange);
+						if (dec.ack) this.confirmSubscription(exchange, payload);
 						if (dec.patches.length) this.ingestWsPatches(dec.patches);
 					}
 				});
@@ -479,78 +513,107 @@ export class MarketBoardRealtimeHub {
 				sock.addEventListener("close", () => {
 					if (this.sockets[exchange].primary === sock) {
 						this.sockets[exchange].primary = undefined;
-						this.sockets[exchange].subscribedHotspots = [];
+						if (exchange !== "binance") slot.subscribedHotspots = [];
+						slot.pending?.clear();
+						slot.retryAt = Date.now() + 5_000;
 						if (this.hasActiveLease(exchange)) {
 							this.wsMode[exchange] = "rest_fallback";
 						}
 					}
 				});
 			} catch {
+				slot.retryAt = Date.now() + 10_000;
 				this.markDegraded(exchange, "ws_connect_failed");
 			}
 		}
-		if (exchange === "binance") {
-			this.syncHotspotSubscriptions("binance");
-		}
+		this.syncHotspotSubscriptions(exchange);
 	}
 
 	private syncHotspotSubscriptions(exchange: MarketBoardExchange): void {
 		const factory = this.resolveWsFactory();
-		if (!factory || !this.hasActiveLease(exchange)) return;
+		if (!factory) return;
 		const hotspots = this.getEffectiveHotspots(exchange);
 		const slot = this.sockets[exchange];
 		const key = hotspots.join(",");
+		if (exchange === "binance" && !hotspots.length) this.clearDegraded(exchange, "ws_public_connect_failed");
 		if (key === slot.subscribedHotspots.join(",")) return;
 
 		if (exchange === "binance") {
 			// Separate `/public` stream route strictly for <=30 hotspot `<symbol>@bookTicker` (v2 Section 5.1)
 			if (slot.publicHotspot) {
-				try { slot.publicHotspot.close(); } catch {}
+				const previous = slot.publicHotspot;
 				slot.publicHotspot = undefined;
+				try { previous.close(); } catch {}
 			}
-			if (!hotspots.length) {
+			slot.subscribedHotspots = [];
+			if (!hotspots.length || (slot.publicRetryAt ?? 0) > Date.now()) return;
+			const reconnectLater = () => {
+				slot.publicHotspot = undefined;
 				slot.subscribedHotspots = [];
-				return;
-			}
+				slot.publicRetryAt = Date.now() + 10_000;
+				this.markDegraded("binance", "ws_public_connect_failed");
+			};
 			const streams = hotspots.map((s) => `${s.toLowerCase()}@bookTicker`).join("/");
 			try {
 				const pubSock = factory(`${BINANCE_PUBLIC_WS_BASE}?streams=${streams}`);
 				slot.publicHotspot = pubSock;
 				slot.subscribedHotspots = hotspots;
+				pubSock.addEventListener("open", () => {
+					if (slot.publicHotspot !== pubSock) return;
+					slot.publicRetryAt = undefined;
+					this.clearDegraded("binance", "ws_public_connect_failed");
+				});
 				pubSock.addEventListener("message", (ev: any) => {
 					if (this.sockets.binance.publicHotspot !== pubSock) return;
 					const payload = typeof ev?.data === "string" ? ev.data : ev;
 					this.ingestWsPatches(decodeBinanceBoardWsMessage(payload));
 				});
+				pubSock.addEventListener("error", () => {
+					if (slot.publicHotspot !== pubSock) return;
+					reconnectLater();
+					try { pubSock.close(); } catch {}
+				});
 				pubSock.addEventListener("close", () => {
-					if (this.sockets.binance.publicHotspot === pubSock) {
-						this.sockets.binance.publicHotspot = undefined;
-						this.sockets.binance.subscribedHotspots = [];
-					}
+					if (slot.publicHotspot === pubSock) reconnectLater();
 				});
 			} catch {
-				this.markDegraded("binance", "ws_public_connect_failed");
+				const failed = slot.publicHotspot;
+				reconnectLater();
+				try { failed?.close(); } catch {}
 			}
 			return;
 		}
 
 		const sock = slot.primary;
-		if (!sock || sock.readyState !== 1 || !hotspots.length) return;
-		try {
+		if (!sock || sock.readyState !== 1) return;
+		const remove = slot.subscribedHotspots.filter(s => !hotspots.includes(s));
+		const add = hotspots.filter(s => !slot.subscribedHotspots.includes(s));
+		const send = (op: "subscribe" | "unsubscribe", contracts: string[]) => {
+			if (!contracts.length) return;
+			slot.pending ??= new Map<string, number>();
+			const pending = slot.pending;
+			const now = Date.now();
 			if (exchange === "okx") {
-				sock.send(JSON.stringify({
-					op: "subscribe",
-					args: hotspots.map((instId) => ({ channel: "tickers", instId })),
-				}));
-				slot.subscribedHotspots = hotspots;
-			} else if (exchange === "gate") {
-				const ts = Math.floor(Date.now() / 1000);
-				sock.send(JSON.stringify({ time: ts, channel: "futures.tickers", event: "subscribe", payload: hotspots }));
-				sock.send(JSON.stringify({ time: ts, channel: "futures.book_ticker", event: "subscribe", payload: hotspots }));
-				slot.subscribedHotspots = hotspots;
+				for (const instId of contracts) pending.set([op, "tickers", instId].join(":"), now);
+				sock.send(JSON.stringify({ op, args: contracts.map(instId => ({ channel: "tickers", instId })) }));
+			} else {
+				const time = Math.floor(Date.now() / 1000);
+				for (const channel of ["futures.tickers", "futures.book_ticker"]) {
+					const id = ++this.controlId;
+					pending.set([op, channel, id].join(":"), now);
+					sock.send(JSON.stringify({ id, time, channel, event: op, payload: contracts }));
+				}
 			}
+		};
+		try {
+			send("unsubscribe", remove);
+			if (slot.primary !== sock) return;
+			send("subscribe", add);
+			if (slot.primary === sock) slot.subscribedHotspots = hotspots;
 		} catch {
-			this.markDegraded(exchange, "ws_subscribe_failed");
+			// A partial send leaves the remote subscription set unknown. Rebuild
+			// a board-only connection on the next viewer refresh.
+			this.resetSubscription(exchange);
 		}
 	}
 
@@ -562,12 +625,14 @@ export class MarketBoardRealtimeHub {
 		if (!existing) return;
 		existing.hotspots = hotspots;
 		for (const ex of existing.venues) {
-			this.syncHotspotSubscriptions(ex);
+			this.ensureVenueTransport(ex);
 		}
 	}
 
 	public releaseLease(leaseId: string): void {
+		const previous = this.leases.get(leaseId);
 		this.leases.delete(leaseId);
+		for (const ex of previous?.venues ?? []) this.syncHotspotSubscriptions(ex);
 		if (this.leases.size === 0 && !this.idleTimer) {
 			this.idleTimer = setTimeout(() => {
 				this.idleTimer = null;
@@ -595,6 +660,9 @@ export class MarketBoardRealtimeHub {
 				slot.publicHotspot = undefined;
 			}
 			slot.subscribedHotspots = [];
+			slot.pending?.clear();
+			slot.retryAt = undefined;
+			slot.publicRetryAt = undefined;
 			this.wsMode[ex] = "idle";
 			if (this.overlays[ex].size > 0) {
 				this.overlays[ex].clear();
@@ -614,6 +682,7 @@ export class MarketBoardRealtimeHub {
 		const known = this.knownContracts[exchange];
 		const perLeaseLists: string[][] = [];
 		for (const lease of this.leases.values()) {
+			if (!lease.venues.includes(exchange)) continue;
 			const list = lease.hotspots?.[exchange];
 			if (!list?.length) continue;
 			const valid = list
@@ -651,24 +720,24 @@ export class MarketBoardRealtimeHub {
 			if (known.size > 0 && !known.has(p.nativeContract)) continue;
 			const map = this.overlays[p.exchange];
 			const prev = map.get(p.nativeContract);
-			const next: NormalizedWsPatch = {
-				exchange: p.exchange,
-				nativeContract: p.nativeContract,
-				price: p.price !== undefined ? p.price : prev?.price,
-				priceChange24h: p.priceChange24h !== undefined ? p.priceChange24h : prev?.priceChange24h,
-				quoteVolume24h: p.quoteVolume24h !== undefined ? p.quoteVolume24h : prev?.quoteVolume24h,
-				high24h: p.high24h !== undefined ? p.high24h : prev?.high24h,
-				low24h: p.low24h !== undefined ? p.low24h : prev?.low24h,
-				bid: p.bid !== undefined ? p.bid : prev?.bid,
-				ask: p.ask !== undefined ? p.ask : prev?.ask,
-				markPrice: p.markPrice !== undefined ? p.markPrice : prev?.markPrice,
-				indexPrice: p.indexPrice !== undefined ? p.indexPrice : prev?.indexPrice,
-				fundingRate: p.fundingRate !== undefined ? p.fundingRate : prev?.fundingRate,
-				nextFundingTimeMs: p.nextFundingTimeMs !== undefined ? p.nextFundingTimeMs : prev?.nextFundingTimeMs,
-				observedAt: p.observedAt !== undefined ? Math.max(prev?.observedAt ?? 0, p.observedAt) : prev?.observedAt,
-				bookAt: p.bookAt !== undefined ? Math.max(prev?.bookAt ?? 0, p.bookAt) : prev?.bookAt,
-				fundingAt: p.fundingAt !== undefined ? Math.max(prev?.fundingAt ?? 0, p.fundingAt) : prev?.fundingAt,
-			};
+			// The three clocks advance independently. Never pair a late value
+			// with a newer timestamp, even inside a combined ticker packet.
+			const accepts = (at?: number, last = 0) =>
+				at != null && at > 0 && at <= now + 5_000 && at >= last;
+			const tick = accepts(p.observedAt, prev?.observedAt) && (p.price ?? 0) > 0;
+			const book = accepts(p.bookAt, prev?.bookAt) && p.bid != null && p.bid > 0 && (p.ask ?? 0) >= p.bid;
+			const funding = accepts(p.fundingAt, prev?.fundingAt);
+			if (!tick && !book && !funding) continue;
+			const next: NormalizedWsPatch = { exchange: p.exchange, nativeContract: p.nativeContract, ...prev };
+			if (tick) Object.assign(next, {
+				price: p.price, observedAt: p.observedAt, priceChange24h: p.priceChange24h,
+				quoteVolume24h: p.quoteVolume24h, high24h: p.high24h, low24h: p.low24h,
+			});
+			if (book) Object.assign(next, { bid: p.bid, ask: p.ask, bookAt: p.bookAt });
+			if (funding) Object.assign(next, {
+				markPrice: p.markPrice, indexPrice: p.indexPrice, fundingRate: p.fundingRate,
+				nextFundingTimeMs: p.nextFundingTimeMs, fundingAt: p.fundingAt,
+			});
 			if (map.size >= 1_000 && !map.has(p.nativeContract)) {
 				const oldest = map.keys().next().value;
 				if (oldest !== undefined) map.delete(oldest);

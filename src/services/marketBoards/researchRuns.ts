@@ -1,18 +1,21 @@
 import { randomUUID } from "node:crypto";
 import type { Client } from "@libsql/client";
+import { ensureResearchRunStorage } from "./boardSchema";
+export { ensureResearchRunStorage } from "./boardSchema";
 import { unifiedLabMutex } from "../labMutex";
 import { computeCrossLegScenarioAccounting } from "./curatedEngine";
 import { evaluateDirectedPair } from "./boardEngine";
 import {
 	type ActualExecutionRecord,
 	executeManifestHistoricalReplay,
+	fetchVerifiedResearchFundingHistory,
 	type HistoricalQuoteDepthFrame,
 	type HistoricalReplayResult,
 	type HistoricalReplayTier,
 	type PublicJsonFetcher,
 } from "./historicalReplay";
 import { fetchAllVenuesBoardSnapshots, fetchVenueBoardSnapshot, MAX_QUOTE_AGE_MS } from "./publicFeeds";
-import { ensureBoardResearchStorage, getResearchManifest } from "./researchRegistry";
+import { getResearchManifest } from "./researchRegistry";
 import type {
 	BoardResearchManifest,
 	BoardResearchRun,
@@ -20,6 +23,7 @@ import type {
 	DiscreteFundingEvent,
 	ForwardEvalOutcomeRow,
 	ForwardEvaluationSummary,
+	MarketBoardExchange,
 } from "./types";
 
 const MAX_RESEARCH_RUNS_PER_PRINCIPAL = 40;
@@ -28,7 +32,6 @@ const MAX_CLOCK_SKEW_FUTURE_MS = 5_000;
 const COST_SENSITIVITY_BPS = [0, 6, 12, 18, 24, 36] as const;
 const MIN_VERIFICATION_SAMPLES = 10;
 
-const runTablesReady = new WeakMap<object, Promise<void>>();
 
 /**
  * Maximum live-quote sampling lag allowed past `targetAt = firstTradableAt + hMin * 60_000`
@@ -39,7 +42,7 @@ export function forwardHorizonToleranceMs(horizonMin: number): number {
 }
 
 function isQuoteFreshAt(observedAt: number, nowMs: number): boolean {
-	return nowMs - observedAt <= MAX_QUOTE_AGE_MS && observedAt - nowMs <= MAX_CLOCK_SKEW_FUTURE_MS;
+	return Number.isFinite(observedAt) && observedAt > 0 && nowMs - observedAt <= MAX_QUOTE_AGE_MS && observedAt - nowMs <= MAX_CLOCK_SKEW_FUTURE_MS;
 }
 
 function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
@@ -66,71 +69,6 @@ function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> 
 	});
 }
 
-export function ensureResearchRunStorage(db: Pick<Client, "execute">): Promise<void> {
-	const cached = runTablesReady.get(db);
-	if (cached) return cached;
-	const init = (async () => {
-		await ensureBoardResearchStorage(db);
-		await db.execute(`
-			CREATE TABLE IF NOT EXISTS board_research_runs (
-				run_id TEXT PRIMARY KEY,
-				principal_key TEXT NOT NULL,
-				manifest_id TEXT NOT NULL,
-				research_run_type TEXT NOT NULL,
-				environment TEXT NOT NULL,
-				status TEXT NOT NULL,
-				created_at TEXT NOT NULL,
-				started_at TEXT,
-				completed_at TEXT,
-				cancelled_at TEXT,
-				params_json TEXT NOT NULL,
-				result_json TEXT,
-				error_message TEXT
-			)
-		`);
-		await db.execute(`
-			CREATE INDEX IF NOT EXISTS idx_brr_principal_created
-			ON board_research_runs (principal_key, created_at DESC)
-		`);
-		await db.execute(`
-			CREATE TABLE IF NOT EXISTS board_research_outcomes (
-				outcome_id TEXT PRIMARY KEY,
-				run_id TEXT NOT NULL,
-				manifest_id TEXT NOT NULL,
-				principal_key TEXT NOT NULL,
-				candidate_key TEXT NOT NULL,
-				symbol TEXT NOT NULL,
-				horizon_min INTEGER NOT NULL,
-				selected_at INTEGER NOT NULL,
-				data_available_at INTEGER NOT NULL,
-				quant_ready_at INTEGER,
-				ai_ready_at INTEGER,
-				first_tradable_at INTEGER,
-				evaluated_at INTEGER NOT NULL,
-				status TEXT NOT NULL,
-				metrics_json TEXT NOT NULL,
-				created_at TEXT NOT NULL
-			)
-		`);
-		await db.execute(`
-			CREATE INDEX IF NOT EXISTS idx_brout_run
-			ON board_research_outcomes (run_id, symbol)
-		`);
-		// Crash-recovery per v2 Section 6.3: mark any orphaned `running` rows from previous process crashes as failed.
-		const orphanedIso = new Date().toISOString();
-		await db.execute({
-			sql: `UPDATE board_research_runs
-				SET status = 'failed', completed_at = ?, error_message = ?
-				WHERE status = 'running'`,
-			args: [orphanedIso, "进程重启，未完成的研究任务已终止并释放租约"],
-		});
-	})().catch((err) => {
-		runTablesReady.delete(db);
-		throw err;
-	});
-	runTablesReady.set(db, init);
-	return init;
-}
 
 /**
  * Deduplicate consecutive entry events for the same `(candidateKey, direction)` within cooldown
@@ -215,6 +153,22 @@ function round(n: number, digits = 2): number {
 	return Math.round((n + Number.EPSILON) * f) / f;
 }
 
+async function pruneResearchRuns(db: Pick<Client, "execute">, principalKey: string) {
+	await db.execute({
+		sql: `DELETE FROM board_research_runs WHERE principal_key = ? AND status != 'running' AND run_id IN (
+			SELECT run_id FROM board_research_runs WHERE principal_key = ? AND status != 'running'
+			ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET ?
+		)`,
+		args: [principalKey, principalKey, MAX_RESEARCH_RUNS_PER_PRINCIPAL],
+	});
+	await db.execute({
+		sql: `DELETE FROM board_research_outcomes WHERE principal_key = ? AND run_id NOT IN (
+			SELECT run_id FROM board_research_runs WHERE principal_key = ?
+		)`,
+		args: [principalKey, principalKey],
+	});
+}
+
 export interface RunExecutionDeps {
 	now?: () => number;
 	extraBusy?: () => boolean;
@@ -231,6 +185,44 @@ export interface RunExecutionDeps {
 	replayFetcher?: PublicJsonFetcher;
 	replayReserveBudget?: (ex: "binance" | "okx" | "gate", weight: number) => boolean;
 	replayUseWorker?: boolean;
+}
+
+// One read per contract and run. A forecast provides the schedule only.
+function settlementReader(start: number, end: number, deps: RunExecutionDeps, signal: AbortSignal) {
+	const series = new Map<string, ReturnType<typeof fetchVerifiedResearchFundingHistory>>();
+	return async (
+		exchange: MarketBoardExchange, symbol: string, leg: "long" | "short",
+		next: number | null | undefined, intervalHours: number | null | undefined, qty: number,
+	): Promise<DiscreteFundingEvent[] | null> => {
+		if (!next || !Number.isSafeInteger(next) || next <= start || !intervalHours || intervalHours <= 0) return null;
+		const period = intervalHours * 3_600_000;
+		if (!Number.isSafeInteger(period) || next - start > period + MAX_CLOCK_SKEW_FUTURE_MS) return null;
+		if (next > end) return [];
+		const key = `${exchange}:${symbol}`;
+		let pending = series.get(key);
+		if (!pending) {
+			pending = fetchVerifiedResearchFundingHistory(exchange, symbol, start + 1, end, {
+				nowMs: end, signal, fetcher: deps.replayFetcher, reserveBudget: deps.replayReserveBudget,
+			});
+			series.set(key, pending);
+		}
+		const { records, meta } = await raceWithAbort(pending, signal);
+		if (meta.status !== "complete") return null;
+		const events: DiscreteFundingEvent[] = [];
+		let expected = next;
+		for (const pt of records) {
+			if (pt.timeMs <= start || pt.timeMs > end || !Number.isFinite(pt.rate)) return null;
+			if (pt.rateType === "Regular") {
+				// Missing or shifted cycles cannot be filled by repeating a forecast.
+				if (Math.abs(pt.timeMs - expected) > MAX_CLOCK_SKEW_FUTURE_MS) return null;
+				expected += period;
+			}
+			if (pt.rate === 0) continue;
+			if (!pt.markPrice || pt.markPrice <= 0 || !Number.isFinite(qty * pt.markPrice)) return null;
+			events.push({ leg, settlementTimeMs: pt.timeMs, notionalUsdt: qty * pt.markPrice, rate: pt.rate });
+		}
+		return expected > end ? events : null;
+	};
 }
 
 interface ActiveRunControl {
@@ -365,7 +357,7 @@ export async function executeBoardResearchRun(
 
 		const done = (async (): Promise<BoardResearchRun> => {
 			try {
-				const evaluatedAt = nowFn();
+				let evaluatedAt = nowFn();
 				if (controller.signal.aborted) throw new Error("cancelled");
 
 				// Branch A: Tiered Historical Replay (M3.1b — R0/R1/R2/R3 in isolated worker_threads)
@@ -416,13 +408,6 @@ export async function executeBoardResearchRun(
 						const latest = await getBoardResearchRun(db, params.principalKey, runId);
 						return latest ?? { ...initialRun, status: "cancelled", cancelledAt: completedAt, errorMessage: "任务已取消或超时" };
 					}
-					await db.execute({
-						sql: `DELETE FROM board_research_runs
-							WHERE principal_key = ? AND run_id NOT IN (
-								SELECT run_id FROM board_research_runs WHERE principal_key = ? ORDER BY created_at DESC LIMIT ?
-							)`,
-						args: [params.principalKey, params.principalKey, MAX_RESEARCH_RUNS_PER_PRINCIPAL],
-					});
 					return { ...initialRun, status: "completed", completedAt, result: null, historicalReplay: replayResult };
 				}
 
@@ -449,6 +434,7 @@ export async function executeBoardResearchRun(
 				}
 				if (controller.signal.aborted) throw new Error("cancelled");
 
+				evaluatedAt = nowFn();
 				const weights = validateWeightedManifestPool(manifest);
 				const { active, excluded, grossWeightPct, cashPct } = weights;
 				// Clock protocol: firstTradableAt MUST be strictly >= max(selectedAt, dataAvailableAt, quantReadyAt, aiReadyAt)
@@ -457,6 +443,7 @@ export async function executeBoardResearchRun(
 					manifest.dataAvailableAt,
 					manifest.quantReadyAt ?? 0,
 					manifest.aiReadyAt ?? 0,
+					...active.map((c) => c.latestQuoteAt ?? c.observedAt ?? 0),
 				);
 				const firstTradableAt = manifest.firstTradableAt != null
 					? Math.max(manifest.firstTradableAt, commonReadyAt)
@@ -476,7 +463,8 @@ export async function executeBoardResearchRun(
 				const primaryHorizonMin = horizons[0] ?? 15;
 				const refNotional = manifest.costAssumptions.referenceNotionalUsdt || 1000;
 				const feePerLegBps = manifest.costAssumptions.feeBpsPerLeg ?? 3;
-				let anyCrossFundingUncovered = false;
+				let anyFundingUncovered = false;
+				const readSettlements = settlementReader(firstTradableAt, evaluatedAt, deps, controller.signal);
 
 				for (const ev of dedupedEvents) {
 					const c = ev.candidate;
@@ -545,25 +533,17 @@ export async function executeBoardResearchRun(
 							continue;
 						}
 
-						// Evaluate actual tradable exit quote
+						const entryFresh = c.observedAt != null && c.observedAt <= firstTradableAt && isQuoteFreshAt(c.observedAt, firstTradableAt);
 						if (isCross && c.longExchange && c.shortExchange) {
 							const lRow = allVenues?.[c.longExchange]?.rows.find((r) => r.symbol === c.symbol && r.assetClass === "crypto_perp");
 							const sRow = allVenues?.[c.shortExchange]?.rows.find((r) => r.symbol === c.symbol && r.assetClass === "crypto_perp");
-							const pair = lRow && sRow ? evaluateDirectedPair(lRow, sRow, manifest.board === "cross_spread", evaluatedAt, {}) : null;
+							const pair = lRow && sRow ? evaluateDirectedPair(lRow, sRow, true, evaluatedAt, {}) : null;
 
-							// Reconstruct entry executable legs strictly from real recorded quotes; NEVER substitute 0 for missing spread!
-							let longEntryPx: number | null = typeof c.longAsk === "number" && c.longAsk > 0 ? c.longAsk : null;
-							let shortEntryPx: number | null = typeof c.shortBid === "number" && c.shortBid > 0 ? c.shortBid : null;
-							if ((longEntryPx == null || shortEntryPx == null) && typeof c.price === "number" && c.price > 0 && typeof c.entryPriceSpreadBps === "number" && Number.isFinite(c.entryPriceSpreadBps)) {
-								// Exact inversion of (shortBid - longAsk) / ((shortBid + longAsk)/2) = f -> shortBid/longAsk = (2+f)/(2-f)
-								const f = c.entryPriceSpreadBps / 10_000;
-								if (Math.abs(f) < 0.5) {
-									longEntryPx = c.price;
-									shortEntryPx = c.price * ((2 + f) / (2 - f));
-								}
-							}
-
+							// Never infer executable sides from a displayed spread.
+							const longEntryPx = c.longAsk;
+							const shortEntryPx = c.shortBid;
 							if (
+								!entryFresh ||
 								!lRow ||
 								!sRow ||
 								!pair ||
@@ -571,8 +551,8 @@ export async function executeBoardResearchRun(
 								lRow.bid <= 0 ||
 								sRow.ask === null ||
 								sRow.ask <= 0 ||
-								longEntryPx == null ||
-								shortEntryPx == null
+								longEntryPx == null || longEntryPx <= 0 ||
+								shortEntryPx == null || shortEntryPx <= 0
 							) {
 								outcomes.push({
 									outcomeId: `out_${randomUUID().replace(/-/g, "").slice(0, 12)}`,
@@ -588,7 +568,7 @@ export async function executeBoardResearchRun(
 									aiReadyAt: manifest.aiReadyAt,
 									firstTradableAt,
 									evaluatedAt,
-									entryPrice: longEntryPx,
+									entryPrice: longEntryPx ?? null,
 									evalPrice: null,
 									absMoveBps: null,
 									grossReturnBps: null,
@@ -599,38 +579,12 @@ export async function executeBoardResearchRun(
 								continue;
 							}
 
-							// Include known discrete funding events occurring inside (firstTradableAt, evaluatedAt] if recorded
-							const fundingEvents: DiscreteFundingEvent[] = [];
-							let fundingCovered = true;
 							const qty = refNotional / longEntryPx;
-							const checkFunding = (
-								leg: "long" | "short",
-								nextTs: number | null | undefined,
-								rate: number | null | undefined,
-								intervalH: number | null | undefined,
-								refMark: number,
-							) => {
-								if (nextTs == null || rate == null) {
-									fundingCovered = false;
-									return;
-								}
-								if (nextTs > firstTradableAt && nextTs <= evaluatedAt) {
-									fundingEvents.push({
-										leg,
-										settlementTimeMs: nextTs,
-										notionalUsdt: qty * refMark,
-										rate,
-									});
-									const stepMs = (intervalH && intervalH > 0 ? intervalH : 8) * 3_600_000;
-									if (nextTs + stepMs <= evaluatedAt) {
-										// Multi-settlement historical realized rates require M3.1b replay archive
-										fundingCovered = false;
-									}
-								}
-							};
-							checkFunding("long", c.longNextFundingTimeMs, c.longFundingRate, c.longIntervalHours, (longEntryPx + lRow.bid) / 2);
-							checkFunding("short", c.shortNextFundingTimeMs, c.shortFundingRate, c.shortIntervalHours, (shortEntryPx + sRow.ask) / 2);
-							if (!fundingCovered) anyCrossFundingUncovered = true;
+							const longEvents = await readSettlements(c.longExchange, c.symbol, "long", c.longNextFundingTimeMs, c.longIntervalHours, qty);
+							const shortEvents = await readSettlements(c.shortExchange, c.symbol, "short", c.shortNextFundingTimeMs, c.shortIntervalHours, qty);
+							const fundingCovered = longEvents !== null && shortEvents !== null;
+							const fundingEvents = fundingCovered ? [...longEvents, ...shortEvents] : [];
+							if (!fundingCovered) anyFundingUncovered = true;
 
 							const slipUsdt = (refNotional * extraSlippageBps) / 10_000;
 							const acct = computeCrossLegScenarioAccounting({
@@ -655,8 +609,8 @@ export async function executeBoardResearchRun(
 								symbol: c.symbol,
 								horizonMin: hMin,
 								evaluationMode: "cross_arb",
-								status: "evaluated",
-								reason: fundingCovered ? "双腿盘口退出有效" : "双腿盘口退出有效（资金费未完整覆盖）",
+								status: fundingCovered ? "evaluated" : "untradable",
+								reason: fundingCovered ? "双腿盘口退出有效" : "结算证据不足，仅保留价格变动",
 								selectedAt: manifest.selectedAt,
 								dataAvailableAt: manifest.dataAvailableAt,
 								quantReadyAt: manifest.quantReadyAt,
@@ -665,24 +619,27 @@ export async function executeBoardResearchRun(
 								evaluatedAt,
 								entryPrice: longEntryPx,
 								evalPrice: lRow.bid,
-								absMoveBps: grossBps !== null ? Math.abs(grossBps) : null,
-								grossReturnBps: grossBps,
-								netReturnBps: acct.netReturnOnSingleLegNotionalBps,
-								netPnlUsdt: acct.netPnlUsdt,
+								absMoveBps: round(Math.abs(acct.pricePnlUsdt) / refNotional * 10_000, 2),
+								grossReturnBps: fundingCovered ? grossBps : null,
+								netReturnBps: fundingCovered ? acct.netReturnOnSingleLegNotionalBps : null,
+								netPnlUsdt: fundingCovered ? acct.netPnlUsdt : null,
 								fundingCashflowCovered: fundingCovered,
 							});
 						} else {
 							const rows = manifest.assetClass === "us_equity" ? (singleSnap?.equities ?? []) : (singleSnap?.rows ?? []);
 							const row = rows.find((r) => r.symbol === c.symbol && r.assetClass === manifest.assetClass);
 							const fresh = row ? isQuoteFreshAt(row.observedAt, evaluatedAt) : false;
-							const hasValidBook = Boolean(row && row.bid !== null && row.bid > 0 && row.ask !== null && row.ask > 0);
+							const hasValidBook = Boolean(row && row.bid !== null && row.bid > 0 && row.ask !== null && row.ask >= row.bid &&
+								isQuoteFreshAt(row.bookAt ?? row.observedAt, evaluatedAt));
+							const entrySide = (isShort ? c.bid : c.ask) ?? 0;
 							if (
 								!row ||
 								!fresh ||
 								c.price == null ||
 								c.price <= 0 ||
 								row.price <= 0 ||
-								(isDirectedSingle && !hasValidBook)
+								!entryFresh ||
+								(isDirectedSingle && (!hasValidBook || !entrySide || entrySide <= 0))
 							) {
 								outcomes.push({
 									outcomeId: `out_${randomUUID().replace(/-/g, "").slice(0, 12)}`,
@@ -693,7 +650,7 @@ export async function executeBoardResearchRun(
 									status: "untradable",
 									reason: isDirectedSingle && row && fresh && !hasValidBook
 										? "到期时买一卖一盘口缺失，无法估算可执行退出价"
-										: "到期时有效报价缺失或已过期",
+										: "入场或到期有效报价缺失或已过期",
 									selectedAt: manifest.selectedAt,
 									dataAvailableAt: manifest.dataAvailableAt,
 									quantReadyAt: manifest.quantReadyAt,
@@ -736,16 +693,15 @@ export async function executeBoardResearchRun(
 								});
 							} else {
 								// Directed role: use real executable bid/ask sides so spread is naturally captured in grossBps
-								const entryExecPx = isShort
-									? (typeof c.bid === "number" && c.bid > 0 ? c.bid : c.price)
-									: (typeof c.ask === "number" && c.ask > 0 ? c.ask : c.price);
+								const entryExecPx = entrySide;
 								const exitExecPx = isShort ? (row.ask as number) : (row.bid as number);
 								const rawSignedBps = round(((exitExecPx - entryExecPx) / entryExecPx) * 10_000, 2);
-								const grossBps = isShort ? -rawSignedBps : rawSignedBps;
-								// Entry book side missing fallback: subtract half spread once conservatively
-								const missingEntrySideSlipBps = (isShort ? c.bid == null : c.ask == null) ? ((row.spreadBps ?? 0) / 2) : 0;
-								const totalFeeBps = feePerLegBps * 2;
-								const netBps = round(grossBps - totalFeeBps - extraSlippageBps - missingEntrySideSlipBps, 2);
+								const events = await readSettlements(row.exchange, c.symbol, isShort ? "short" : "long",
+									c.nextFundingTimeMs, c.fundingIntervalHours, refNotional / entryExecPx);
+								if (!events) anyFundingUncovered = true;
+								const funding = events?.reduce((sum, e) => sum + (isShort ? 1 : -1) * e.rate * e.notionalUsdt, 0) ?? 0;
+								const grossBps = round((isShort ? -rawSignedBps : rawSignedBps) + funding * 10_000 / refNotional, 2);
+								const netBps = round(grossBps - feePerLegBps * 2 - extraSlippageBps, 2);
 								const netUsdt = round((refNotional * netBps) / 10_000, 4);
 								outcomes.push({
 									outcomeId: `out_${randomUUID().replace(/-/g, "").slice(0, 12)}`,
@@ -753,8 +709,9 @@ export async function executeBoardResearchRun(
 									symbol: c.symbol,
 									horizonMin: hMin,
 									evaluationMode: "directed",
-									status: "evaluated",
-									reason: "定向收益已核验",
+									status: events ? "evaluated" : "untradable",
+									reason: events ? "定向收益已核验" : "结算证据不足，仅保留价格变动",
+									fundingCashflowCovered: events !== null,
 									selectedAt: manifest.selectedAt,
 									dataAvailableAt: manifest.dataAvailableAt,
 									quantReadyAt: manifest.quantReadyAt,
@@ -764,9 +721,9 @@ export async function executeBoardResearchRun(
 									entryPrice: entryExecPx,
 									evalPrice: exitExecPx,
 									absMoveBps: Math.abs(rawSignedBps),
-									grossReturnBps: round(grossBps - missingEntrySideSlipBps, 2),
-									netReturnBps: netBps,
-									netPnlUsdt: netUsdt,
+									grossReturnBps: events ? grossBps : null,
+									netReturnBps: events ? netBps : null,
+									netPnlUsdt: events ? netUsdt : null,
 								});
 							}
 						}
@@ -844,8 +801,8 @@ export async function executeBoardResearchRun(
 				} else if (directedEvaluated.length < MIN_VERIFICATION_SAMPLES) {
 					biasDisclosures.push(`有效定向到期样本数（${directedEvaluated.length}）低于最低验证门槛（${MIN_VERIFICATION_SAMPLES}），当前结论为「待验证」。`);
 				}
-				if (anyCrossFundingUncovered) {
-					biasDisclosures.push("跨所前向快照未完整覆盖期中实结资金费流水，净收益仅含盘口价差与已知单期费率。");
+				if (anyFundingUncovered) {
+					biasDisclosures.push("部分样本缺少实际结算费率、结算标记价格或完整周期记录，仅保留价格变动，不计入净收益和成本敏感度。");
 				}
 				if (weights.overAllocated) {
 					biasDisclosures.push(`组合总配置权重 ${grossWeightPct}% 超过 100%，需在回测与风控中显式按杠杆或现金约束审视。`);
@@ -965,21 +922,6 @@ export async function executeBoardResearchRun(
 					});
 				}
 
-				// Bound retained runs per principal AND cascade-clean orphaned outcome rows
-				await db.execute({
-					sql: `DELETE FROM board_research_runs
-						WHERE principal_key = ? AND run_id NOT IN (
-							SELECT run_id FROM board_research_runs WHERE principal_key = ? ORDER BY created_at DESC LIMIT ?
-						)`,
-					args: [params.principalKey, params.principalKey, MAX_RESEARCH_RUNS_PER_PRINCIPAL],
-				});
-				await db.execute({
-					sql: `DELETE FROM board_research_outcomes
-						WHERE principal_key = ? AND run_id NOT IN (
-							SELECT run_id FROM board_research_runs WHERE principal_key = ?
-						)`,
-					args: [params.principalKey, params.principalKey],
-				});
 
 				return { ...initialRun, status: "completed", completedAt, result };
 			} catch (err) {
@@ -1004,6 +946,8 @@ export async function executeBoardResearchRun(
 				clearTimeout(timer);
 				activeRuns.delete(runId);
 				lease.release();
+				// Apply the same cap after forward evaluation, replay, failure and cancellation.
+				await pruneResearchRuns(db, params.principalKey).catch(() => {});
 			}
 		})();
 

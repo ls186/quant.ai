@@ -47,6 +47,7 @@ import {
 	defaultRiskLimitsForMode,
 } from "../../src/arbExec/types";
 import type { ArbVenueTransport, VenueProtocolPayload } from "../../src/arbExec/venueAdapters";
+import { mockSizingReader, planRequest } from "./helpers/arbSizing";
 import type { SizingAlignInput, VenueContractSpec } from "../../src/services/arbPaper/sizingAligner";
 
 function makeSpec(overrides: Partial<VenueContractSpec> = {}): VenueContractSpec {
@@ -517,6 +518,7 @@ async function testGovernancePrincipalsMultiLevelRecoveryAndProxy() {
 	const engine = new ArbExecutionEngine({
 		db: dbHandle,
 		mode: "testnet",
+		serverSizingReader: mockSizingReader(() => clock, makeSizingInput),
 		transport,
 		stepUpAuth: stepUp,
 		streamPool,
@@ -645,7 +647,7 @@ async function testGovernancePrincipalsMultiLevelRecoveryAndProxy() {
 	const operatorPlan = await engine.createExecutionPlan({
 		operatorId: issued.principal.principalId,
 		role: "operator",
-		sizingInput: makeSizingInput(clock),
+		request: planRequest(),
 	});
 	await assert.rejects(
 		() => engine.submitOpenPosition({
@@ -950,6 +952,7 @@ async function testBatch08AuditHardening() {
 	const engCap = new ArbExecutionEngine({
 		db: dbCap,
 		mode: "testnet",
+		serverSizingReader: mockSizingReader(() => clock, makeSizingInput),
 		transport: fillTransport,
 		stepUpAuth: stepUp,
 		streamPool: spCap,
@@ -1019,11 +1022,7 @@ async function testBatch08AuditHardening() {
 		principalToken: issCap.principalToken,
 	});
 	// Direct bypass attempt for 2nd symbol (ETH) via `submitOpenPosition` MUST be blocked by `verifyPrincipalInTx` (`effective_max_active_positions_reached`)!
-	const ethSizing = makeSizingInput(clock, "210");
-	ethSizing.economicSymbol = "ETH";
-	ethSizing.longSpec = makeSpec({ exchange: "binance", baseAsset: "ETH", contractId: "ETHUSDT" });
-	ethSizing.shortSpec = makeSpec({ exchange: "okx", baseAsset: "ETH", contractId: "ETH-USDT-SWAP", nativeUnit: "contract" });
-	const ethPlan = await engCap.createExecutionPlan({ operatorId: issCap.principal.principalId, role: "auto_strategy", sizingInput: ethSizing });
+	const ethPlan = await engCap.createExecutionPlan({ operatorId: issCap.principal.principalId, role: "auto_strategy", request: planRequest("ETH") });
 	await assert.rejects(
 		() => engCap.submitOpenPosition({
 			operatorId: issCap.principal.principalId,
@@ -1046,6 +1045,7 @@ async function testBatch08AuditHardening() {
 	const engHalt = new ArbExecutionEngine({
 		db: dbHalt,
 		mode: "testnet",
+		serverSizingReader: mockSizingReader(() => clock, makeSizingInput),
 		transport: noopTransport,
 		stepUpAuth: stepUp,
 		streamPool: spHalt,

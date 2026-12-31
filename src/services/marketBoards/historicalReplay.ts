@@ -106,6 +106,7 @@ export interface VenueMarginAccountSnapshot {
 	liquidationTriggered: boolean;
 	liquidationTruncated: boolean;
 	liquidationAtMs: number | null;
+	liquidationWindowMs: { startMs: number; endMs: number } | null;
 }
 
 export interface ReplayLegSummary {
@@ -139,6 +140,12 @@ export interface HistoricalReplayResult {
 	executedInWorker: boolean;
 	dataStatus: "complete" | "incomplete";
 	requestedWindow: { startMs: number; endMs: number; lookbackDays: number };
+	effectiveWindow: { startMs: number; endMs: number } | null;
+	/** Two intrabar orderings, not exact event times or guaranteed upper/lower bounds. */
+	hourlyStress: {
+		earlyExtreme: { liquidation: boolean; netPnlUsdt: number };
+		lateExtreme: { liquidation: boolean; netPnlUsdt: number };
+	} | null;
 	seriesAudits: VerifiedSeriesMetadata[];
 	venueMarginAccounts: VenueMarginAccountSnapshot[];
 	sharedMarginPoolUsed: false;
@@ -525,7 +532,7 @@ export async function fetchVerifiedResearchHourlyKlines(
 ): Promise<{ records: HistoricalHourlyCandle[]; meta: VerifiedSeriesMetadata }> {
 	const symbol = String(baseSymbol || "").trim().toUpperCase();
 	const nowMs = deps.nowMs ?? Date.now();
-	const reqStart = Math.floor(startMs / HOUR_MS) * HOUR_MS;
+	const reqStart = Math.ceil(startMs / HOUR_MS) * HOUR_MS;
 	const reqEnd = Math.min(Math.floor(endMs / HOUR_MS) * HOUR_MS, Math.floor(nowMs / HOUR_MS) * HOUR_MS);
 	const gaps: string[] = [];
 	const unit: "ms" | "sec_to_ms" = exchange === "gate" ? "sec_to_ms" : "ms";
@@ -563,7 +570,7 @@ export async function fetchVerifiedResearchHourlyKlines(
 		};
 	};
 
-	if (!symbol || reqStart <= 0 || reqStart >= reqEnd) {
+	if (!symbol || !Number.isSafeInteger(reqStart) || !Number.isSafeInteger(reqEnd) || reqStart <= 0 || reqStart >= reqEnd) {
 		return makeResult("invalid_kline_window");
 	}
 
@@ -574,7 +581,8 @@ export async function fetchVerifiedResearchHourlyKlines(
 	const pageLimit = exchange === "okx" ? 100 : exchange === "binance" ? 499 : 200;
 	const maxPages = 32;
 
-	let cursorEnd = reqEnd;
+	// All venue cursors below refer to candle opening times, inclusive.
+	let cursorEnd = reqEnd - HOUR_MS;
 	try {
 		while (cursorEnd >= reqStart && pagesFetched < maxPages) {
 			if (deps.signal?.aborted) throw new Error("cancelled");
@@ -644,8 +652,12 @@ export async function fetchVerifiedResearchHourlyKlines(
 				) {
 					return makeResult("kline_invalid_candle_row");
 				}
+				if (candle.timeMs < reqStart || candle.timeMs + HOUR_MS > reqEnd) continue;
+				if (!Number.isSafeInteger(candle.timeMs) || candle.timeMs % HOUR_MS !== 0) return makeResult("kline_unaligned");
+				if (exchange === "okx" && Array.isArray(row) && row[8] !== undefined && String(row[8]) !== "1") {
+					return makeResult("kline_unconfirmed");
+				}
 				pageTs.push(candle.timeMs);
-				if (candle.timeMs < reqStart || candle.timeMs > reqEnd) continue;
 				const prev = byTime.get(candle.timeMs);
 				// Full OHLCV duplicate conflict check (P0-3: high/low directly govern R1 liquidation checks)
 				if (
@@ -688,10 +700,10 @@ export async function fetchVerifiedResearchHourlyKlines(
 		return makeResult("empty_kline_history_not_proof");
 	}
 	// Strict 1-hour continuity check (> HOUR_MS catches even a single missing 1H bar, P0-3)
-	if (sorted[0].timeMs - reqStart > HOUR_MS) {
+	if (sorted[0].timeMs !== reqStart) {
 		gaps.push(`kline_leading_gap:${reqStart}->${sorted[0].timeMs}`);
 	}
-	if (reqEnd - sorted[sorted.length - 1].timeMs > HOUR_MS) {
+	if (reqEnd - sorted[sorted.length - 1].timeMs !== HOUR_MS) {
 		gaps.push(`kline_trailing_gap:${sorted[sorted.length - 1].timeMs}->${reqEnd}`);
 	}
 	for (let i = 1; i < sorted.length; i++) {
@@ -721,6 +733,12 @@ export function computeHistoricalReplayCore(input: HistoricalReplayComputeInput,
 	};
 
 	const gaps = [...(input.globalGaps || [])];
+	const hour = 3_600_000;
+	const start = Math.max(input.startMs, input.entryTimestampMs);
+	const end = Math.min(input.endMs, input.exitTimestampMs);
+	const entry = input.tier === "R0" ? start : Math.ceil(start / hour) * hour;
+	const exit = input.tier === "R0" ? end : Math.floor(end / hour) * hour;
+	if (!(entry < exit)) gaps.push("empty_effective_window");
 	const biasDisclosures: string[] = [
 		"post_hoc_selection_bias: 当前标的/组合选择发生在历史窗口之后，回放仅用于压力与机制情景分析，不可直接归因为实盘前向超额收益。",
 		"survivorship_bias_disclosure: 历史公共接口未覆盖全部退市或更名合约，需单列幸存者偏差。",
@@ -748,6 +766,7 @@ export function computeHistoricalReplayCore(input: HistoricalReplayComputeInput,
 				liquidationTriggered: false,
 				liquidationTruncated: false,
 				liquidationAtMs: null,
+				liquidationWindowMs: null,
 			};
 			venueAccounts.set(ex, acc);
 		}
@@ -763,7 +782,8 @@ export function computeHistoricalReplayCore(input: HistoricalReplayComputeInput,
 	let totalNotional = 0;
 	let totalNetFunding = 0;
 	let totalPricePnl: number | null = input.tier === "R0" ? null : 0;
-	let pricePnlComplete = true;
+	let pricePnlComplete = !input.seriesAudits.some((a) => a.kind === "kline_1h" && a.status !== "complete");
+	const fundingComplete = !input.seriesAudits.some((a) => a.kind === "funding" && a.status !== "complete");
 	let uncoveredPriceNotionalUsdt = 0;
 	let totalFees = 0;
 	let totalConservative = 0;
@@ -826,11 +846,9 @@ export function computeHistoricalReplayCore(input: HistoricalReplayComputeInput,
 				if (pt.predictedRateBefore != null && Number.isFinite(pt.predictedRateBefore)) {
 					hasAnyPredictedBefore = true;
 				}
-				const nearEntry = Math.abs(pt.timeMs - input.entryTimestampMs) <= SAME_MS_TOLERANCE;
-				const nearExit = Math.abs(pt.timeMs - input.exitTimestampMs) <= SAME_MS_TOLERANCE;
-				if (pt.timeMs < input.entryTimestampMs - SAME_MS_TOLERANCE || pt.timeMs > input.exitTimestampMs + SAME_MS_TOLERANCE) {
-					continue;
-				}
+				if (pt.timeMs < entry || pt.timeMs > exit) continue;
+				const nearEntry = Math.abs(pt.timeMs - entry) <= SAME_MS_TOLERANCE;
+				const nearExit = Math.abs(pt.timeMs - exit) <= SAME_MS_TOLERANCE;
 				const cf = (isLong ? -1 : 1) * pt.rate * notional;
 				fundingCount++;
 				if (nearEntry || nearExit) {
@@ -866,25 +884,28 @@ export function computeHistoricalReplayCore(input: HistoricalReplayComputeInput,
 
 		if (input.tier !== "R0") {
 			const computeLegSeriesPnl = (
-				candles: HistoricalHourlyCandle[],
+				series: HistoricalHourlyCandle[],
 				exchange: MarketBoardExchange | null,
 				isLong: boolean,
 			): number | null => {
-				if (!exchange || !candles || candles.length < 2) {
+				const candles = (series ?? []).filter(c => c.timeMs >= entry && c.timeMs + hour <= exit);
+				if (!exchange || !candles.length || candles.length * hour !== exit - entry ||
+					candles.some((c, i) => c.timeMs !== entry + i * hour ||
+						![c.open, c.close, c.low, c.high].every(v => Number.isFinite(v) && v > 0) ||
+						c.low > Math.min(c.open, c.close) || c.high < Math.max(c.open, c.close))) {
 					legGaps.push(`insufficient_1h_candles:${exchange ?? "unknown"}:${leg.symbol}`);
 					return null;
 				}
 				ensureVenue(exchange);
-				const entryPx = candles[0].open > 0 ? candles[0].open : candles[0].close;
+				const entryPx = candles[0].open;
 				const exitPx = candles[candles.length - 1].close;
-				if (!(entryPx > 0) || !(exitPx > 0)) return null;
 				let prevClose = entryPx;
 				for (const c of candles) {
 					const worstPx = isLong ? c.low : c.high;
 					const stepDelta = ((isLong ? 1 : -1) * (c.close - prevClose) / entryPx) * notional;
 					const worstMtmDelta = ((isLong ? 1 : -1) * (worstPx - prevClose) / entryPx) * notional;
 					timelineEvents.push({ timeMs: c.timeMs, seq: eventSeq++, exchange, kind: "price_wick", deltaUsdt: worstMtmDelta });
-					timelineEvents.push({ timeMs: c.timeMs + 1, seq: eventSeq++, exchange, kind: "price_revert", deltaUsdt: stepDelta - worstMtmDelta });
+					timelineEvents.push({ timeMs: c.timeMs + hour - 1, seq: eventSeq++, exchange, kind: "price_revert", deltaUsdt: stepDelta - worstMtmDelta });
 					prevClose = c.close;
 				}
 				return ((isLong ? 1 : -1) * (exitPx - entryPx) / entryPx) * notional;
@@ -924,7 +945,7 @@ export function computeHistoricalReplayCore(input: HistoricalReplayComputeInput,
 
 		// R2: quote/depth archive check using unified midpoint denominator (v2 Section 4.2, P1-3)
 		if (input.tier === "R2") {
-			const frames = leg.quoteDepthFrames ?? [];
+			const frames = (leg.quoteDepthFrames ?? []).filter(f => f.observedAt >= entry && f.observedAt <= exit);
 			if (frames.length === 0) {
 				legGaps.push(`missing_r2_quote_depth_archive:${leg.symbol}`);
 			} else {
@@ -999,7 +1020,7 @@ export function computeHistoricalReplayCore(input: HistoricalReplayComputeInput,
 	for (const [ex, acc] of venueAccounts.entries()) {
 		if (acc.feesPaidUsdt > 0) {
 			timelineEvents.push({
-				timeMs: input.exitTimestampMs + 2,
+				timeMs: exit,
 				seq: eventSeq++,
 				exchange: ex,
 				kind: "close_fee",
@@ -1008,80 +1029,94 @@ export function computeHistoricalReplayCore(input: HistoricalReplayComputeInput,
 		}
 	}
 
-	// Simulate independent per-venue equity curve & liquidation truncation (NEVER shared across venues, P0-4)
-	timelineEvents.sort((a, b) => a.timeMs - b.timeMs || a.seq - b.seq);
-	const runningEquity = new Map<MarketBoardExchange, number>();
-	const runningPeak = new Map<MarketBoardExchange, number>();
-	const realizedFundingByVenue = new Map<MarketBoardExchange, number>();
-	const realizedPriceByVenue = new Map<MarketBoardExchange, number>();
-	const realizedFeeByVenue = new Map<MarketBoardExchange, number>();
+	// Recompute independent account paths for both orderings of the hourly extreme vs funding.
+	const simulate = (late: boolean) => {
+		const accounts = new Map<MarketBoardExchange, VenueMarginAccountSnapshot>();
+		for (const [exchange, acc] of venueAccounts) accounts.set(exchange, { ...acc });
+		const events = timelineEvents.map(ev => late && ev.kind === "price_wick"
+			? { ...ev, timeMs: ev.timeMs + hour - 2 } : ev);
+		events.sort((a, b) => a.timeMs - b.timeMs || a.seq - b.seq);
+		const runningEquity = new Map<MarketBoardExchange, number>();
+		const runningPeak = new Map<MarketBoardExchange, number>();
+		const realizedFundingByVenue = new Map<MarketBoardExchange, number>();
+		const realizedPriceByVenue = new Map<MarketBoardExchange, number>();
+		const realizedFeeByVenue = new Map<MarketBoardExchange, number>();
 
-	for (const [ex, acc] of venueAccounts.entries()) {
-		const openFee = acc.feesPaidUsdt * 0.5;
-		const startEq = acc.initialBalanceUsdt - openFee;
-		runningEquity.set(ex, startEq);
-		runningPeak.set(ex, acc.initialBalanceUsdt);
-		realizedFundingByVenue.set(ex, 0);
-		realizedPriceByVenue.set(ex, 0);
-		realizedFeeByVenue.set(ex, openFee);
-		acc.minEquityUsdt = Math.min(acc.minEquityUsdt, startEq);
-		const maintReq = acc.peakNotionalUsdt * acc.maintenanceMarginRate;
-		if (startEq <= maintReq) {
-			acc.liquidationTriggered = true;
-			acc.liquidationTruncated = true;
-			acc.liquidationAtMs = input.entryTimestampMs;
+		for (const [ex, acc] of accounts.entries()) {
+			const openFee = acc.feesPaidUsdt * 0.5;
+			const startEq = acc.initialBalanceUsdt - openFee;
+			runningEquity.set(ex, startEq);
+			runningPeak.set(ex, acc.initialBalanceUsdt);
+			realizedFundingByVenue.set(ex, 0);
+			realizedPriceByVenue.set(ex, 0);
+			realizedFeeByVenue.set(ex, openFee);
+			acc.minEquityUsdt = Math.min(acc.minEquityUsdt, startEq);
+			const maintReq = acc.peakNotionalUsdt * acc.maintenanceMarginRate;
+			if (startEq <= maintReq) {
+				acc.liquidationTriggered = true;
+				acc.liquidationTruncated = true;
+				acc.liquidationAtMs = entry;
+			}
 		}
-	}
 
-	for (const ev of timelineEvents) {
-		const acc = venueAccounts.get(ev.exchange);
-		if (!acc) continue;
-		// Once liquidated, freeze this venue's account and stop accruing any subsequent rebound gains or funding (P0-4)
-		if (acc.liquidationTriggered) {
-			acc.liquidationTruncated = true;
-			continue;
+		for (const ev of events) {
+			const acc = accounts.get(ev.exchange);
+			if (!acc) continue;
+			// Once liquidated, freeze this venue's account and stop accruing any subsequent rebound gains or funding (P0-4)
+			if (acc.liquidationTriggered) {
+				acc.liquidationTruncated = true;
+				continue;
+			}
+			const eq = (runningEquity.get(ev.exchange) ?? acc.initialBalanceUsdt) + ev.deltaUsdt;
+			runningEquity.set(ev.exchange, eq);
+			if (ev.kind === "funding") {
+				realizedFundingByVenue.set(ev.exchange, (realizedFundingByVenue.get(ev.exchange) ?? 0) + ev.deltaUsdt);
+			} else if (ev.kind === "price_wick" || ev.kind === "price_revert") {
+				realizedPriceByVenue.set(ev.exchange, (realizedPriceByVenue.get(ev.exchange) ?? 0) + ev.deltaUsdt);
+			} else if (ev.kind === "close_fee") {
+				realizedFeeByVenue.set(ev.exchange, (realizedFeeByVenue.get(ev.exchange) ?? 0) + Math.abs(ev.deltaUsdt));
+			}
+			const peak = Math.max(runningPeak.get(ev.exchange) ?? acc.initialBalanceUsdt, eq);
+			runningPeak.set(ev.exchange, peak);
+			if (eq < acc.minEquityUsdt) acc.minEquityUsdt = eq;
+			if (peak > 0) {
+				const dd = ((peak - eq) / peak) * 100;
+				if (dd > acc.maxDrawdownPct) acc.maxDrawdownPct = dd;
+			}
+			const maintReq = acc.peakNotionalUsdt * acc.maintenanceMarginRate;
+			if (eq <= maintReq) {
+				acc.liquidationTriggered = true;
+				acc.liquidationTruncated = true;
+				if (input.tier === "R0" || ev.kind === "close_fee" || ev.timeMs >= exit) {
+					acc.liquidationAtMs = ev.timeMs;
+				} else {
+					const startMs = Math.floor(ev.timeMs / hour) * hour;
+					acc.liquidationWindowMs = { startMs, endMs: startMs + hour };
+				}
+				// Cap post-liquidation equity at max(0, eq) — isolated/cross account cannot recover from liquidation
+				runningEquity.set(ev.exchange, Math.max(0, eq));
+			}
 		}
-		const eq = (runningEquity.get(ev.exchange) ?? acc.initialBalanceUsdt) + ev.deltaUsdt;
-		runningEquity.set(ev.exchange, eq);
-		if (ev.kind === "funding") {
-			realizedFundingByVenue.set(ev.exchange, (realizedFundingByVenue.get(ev.exchange) ?? 0) + ev.deltaUsdt);
-		} else if (ev.kind === "price_wick" || ev.kind === "price_revert") {
-			realizedPriceByVenue.set(ev.exchange, (realizedPriceByVenue.get(ev.exchange) ?? 0) + ev.deltaUsdt);
-		} else if (ev.kind === "close_fee") {
-			realizedFeeByVenue.set(ev.exchange, (realizedFeeByVenue.get(ev.exchange) ?? 0) + Math.abs(ev.deltaUsdt));
-		}
-		const peak = Math.max(runningPeak.get(ev.exchange) ?? acc.initialBalanceUsdt, eq);
-		runningPeak.set(ev.exchange, peak);
-		if (eq < acc.minEquityUsdt) acc.minEquityUsdt = eq;
-		if (peak > 0) {
-			const dd = ((peak - eq) / peak) * 100;
-			if (dd > acc.maxDrawdownPct) acc.maxDrawdownPct = dd;
-		}
-		const maintReq = acc.peakNotionalUsdt * acc.maintenanceMarginRate;
-		if (eq <= maintReq) {
-			acc.liquidationTriggered = true;
-			acc.liquidationTruncated = true;
-			acc.liquidationAtMs = ev.timeMs;
-			// Cap post-liquidation equity at max(0, eq) — isolated/cross account cannot recover from liquidation
-			runningEquity.set(ev.exchange, Math.max(0, eq));
-		}
-	}
 
-	const venueMarginSnapshots: VenueMarginAccountSnapshot[] = [];
-	let anyLiquidation = false;
-	let venueNetDeltaSum = 0;
-	for (const [ex, acc] of venueAccounts.entries()) {
-		const finalEq = runningEquity.get(ex) ?? acc.initialBalanceUsdt;
-		acc.finalEquityUsdt = Number(finalEq.toFixed(6));
-		acc.realizedFundingUsdt = Number((realizedFundingByVenue.get(ex) ?? 0).toFixed(6));
-		acc.realizedPricePnlUsdt = Number((realizedPriceByVenue.get(ex) ?? 0).toFixed(6));
-		acc.feesPaidUsdt = Number((realizedFeeByVenue.get(ex) ?? acc.feesPaidUsdt).toFixed(6));
-		acc.minEquityUsdt = Number(acc.minEquityUsdt.toFixed(6));
-		acc.maxDrawdownPct = Number(acc.maxDrawdownPct.toFixed(4));
-		venueNetDeltaSum += finalEq - acc.initialBalanceUsdt;
-		if (acc.liquidationTriggered) anyLiquidation = true;
-		venueMarginSnapshots.push(acc);
-	}
+		const venueMarginSnapshots: VenueMarginAccountSnapshot[] = [];
+		let anyLiquidation = false;
+		let venueNetDeltaSum = 0;
+		for (const [ex, acc] of accounts.entries()) {
+			const finalEq = runningEquity.get(ex) ?? acc.initialBalanceUsdt;
+			acc.finalEquityUsdt = Number(finalEq.toFixed(6));
+			acc.realizedFundingUsdt = Number((realizedFundingByVenue.get(ex) ?? 0).toFixed(6));
+			acc.realizedPricePnlUsdt = Number((realizedPriceByVenue.get(ex) ?? 0).toFixed(6));
+			acc.feesPaidUsdt = Number((realizedFeeByVenue.get(ex) ?? acc.feesPaidUsdt).toFixed(6));
+			acc.minEquityUsdt = Number(acc.minEquityUsdt.toFixed(6));
+			acc.maxDrawdownPct = Number(acc.maxDrawdownPct.toFixed(4));
+			venueNetDeltaSum += finalEq - acc.initialBalanceUsdt;
+			if (acc.liquidationTriggered) anyLiquidation = true;
+			venueMarginSnapshots.push(acc);
+		}
+		return { anyLiquidation, venueNetDeltaSum, venueMarginSnapshots };
+	};
+
+	const { anyLiquidation, venueNetDeltaSum, venueMarginSnapshots } = simulate(false);
 
 	if (anyLiquidation) {
 		biasDisclosures.push("independent_venue_liquidation_truncated: 至少一家交易所独立保证金账户触发强平线，已截断该所后续反弹收益与资金费。");
@@ -1089,7 +1124,7 @@ export function computeHistoricalReplayCore(input: HistoricalReplayComputeInput,
 
 	let r3Comparison: HistoricalReplayResult["r3Comparison"] = null;
 	if (input.tier === "R3") {
-		const recs = input.actualRecords ?? [];
+		const recs = (input.actualRecords ?? []).filter(r => r.timeMs >= entry && r.timeMs <= exit);
 		const fwd = recs.filter((r) => r.source === "forward_simulation");
 		const act = recs.filter((r) => r.source === "actual_order_bill");
 		if (act.length === 0) {
@@ -1118,7 +1153,7 @@ export function computeHistoricalReplayCore(input: HistoricalReplayComputeInput,
 	const effectivePricePnl: number | null = input.tier === "R0"
 		? null
 		: (pricePnlComplete ? Number((totalPricePnl ?? 0).toFixed(6)) : null);
-	const effectiveNetTotal: number | null = (input.tier !== "R0" && !pricePnlComplete)
+	const effectiveNetTotal: number | null = (entry >= exit || !input.legs.length || !fundingComplete || (input.tier !== "R0" && !pricePnlComplete))
 		? null
 		: Number((anyLiquidation ? venueNetDeltaSum : (totalNetFunding + (effectivePricePnl ?? 0) - totalFees)).toFixed(6));
 	const effectiveConservative: number | null = effectiveNetTotal;
@@ -1126,8 +1161,19 @@ export function computeHistoricalReplayCore(input: HistoricalReplayComputeInput,
 		? Number((effectiveNetTotal + (anyLiquidation ? 0 : (allAmbiguousHighDelta - allAmbiguousLowDelta))).toFixed(6))
 		: null;
 
+	let hourlyStress: HistoricalReplayResult["hourlyStress"] = null;
+	if (input.tier !== "R0" && effectiveNetTotal !== null) {
+		const late = simulate(true);
+		hourlyStress = {
+			earlyExtreme: { liquidation: anyLiquidation, netPnlUsdt: effectiveNetTotal },
+			lateExtreme: { liquidation: late.anyLiquidation, netPnlUsdt: Number(late.venueNetDeltaSum.toFixed(6)) },
+		};
+		biasDisclosures.push("小时内极值相对结算的先后未知，分别模拟极值在小时初和小时末出现，主结果采用小时初情景。");
+	}
 	return {
 		replayTier: input.tier,
+		effectiveWindow: entry < exit && (input.tier === "R0" || pricePnlComplete) ? { startMs: entry, endMs: exit } : null,
+		hourlyStress,
 		tierDisclosure: TIER_DISCLOSURES[input.tier],
 		replayKind: input.replayKind,
 		executedInWorker,
@@ -1206,6 +1252,7 @@ export function runHistoricalReplayInWorker(
 	return new Promise<HistoricalReplayResult>((resolvePromise, rejectPromise) => {
 		const worker = new Worker(buildWorkerEvalSource(), {
 			eval: true,
+			env: {}, execArgv: [],
 			workerData: input,
 			resourceLimits: {
 				maxOldGenerationSizeMb: 128,
@@ -1304,6 +1351,8 @@ export async function executeManifestHistoricalReplay(
 	const lookbackDays = Math.max(1, Math.min(90, Number.isFinite(rawDays) ? Math.floor(rawDays) : 7));
 	const endMs = nowMs;
 	const startMs = endMs - lookbackDays * DAY_MS;
+	const entryMs = tier === "R0" ? startMs : Math.ceil(startMs / HOUR_MS) * HOUR_MS;
+	const exitMs = tier === "R0" ? endMs : Math.floor(endMs / HOUR_MS) * HOUR_MS;
 
 	const notionalBase = Math.max(10, Math.min(500_000, Number(options.notionalPerLegUsdt ?? manifest.costAssumptions.referenceNotionalUsdt ?? 1000)));
 	const initialBalancePerVenueUsdt = Math.max(50, Math.min(10_000_000, Number(options.initialBalancePerVenueUsdt ?? Math.max(notionalBase * 2, 1000))));
@@ -1375,7 +1424,7 @@ export async function executeManifestHistoricalReplay(
 		let shortCandles: HistoricalHourlyCandle[] = [];
 
 		if (longEx) {
-			const fRes = await fetchVerifiedResearchFundingHistory(longEx, cand.symbol, startMs, endMs, {
+			const fRes = await fetchVerifiedResearchFundingHistory(longEx, cand.symbol, entryMs, exitMs, {
 				fetcher: options.fetcher,
 				reserveBudget: options.reserveBudget,
 				nowMs,
@@ -1386,7 +1435,7 @@ export async function executeManifestHistoricalReplay(
 			if (fRes.meta.status === "incomplete") legGaps.push(...fRes.meta.gaps.map((g) => `${longEx}:${g}`));
 
 			if (tier !== "R0") {
-				const kRes = await fetchVerifiedResearchHourlyKlines(longEx, cand.symbol, startMs, endMs, {
+				const kRes = await fetchVerifiedResearchHourlyKlines(longEx, cand.symbol, entryMs, exitMs, {
 					fetcher: options.fetcher,
 					reserveBudget: options.reserveBudget,
 					nowMs,
@@ -1399,7 +1448,7 @@ export async function executeManifestHistoricalReplay(
 		}
 
 		if (shortEx) {
-			const fRes = await fetchVerifiedResearchFundingHistory(shortEx, cand.symbol, startMs, endMs, {
+			const fRes = await fetchVerifiedResearchFundingHistory(shortEx, cand.symbol, entryMs, exitMs, {
 				fetcher: options.fetcher,
 				reserveBudget: options.reserveBudget,
 				nowMs,
@@ -1410,7 +1459,7 @@ export async function executeManifestHistoricalReplay(
 			if (fRes.meta.status === "incomplete") legGaps.push(...fRes.meta.gaps.map((g) => `${shortEx}:${g}`));
 
 			if (tier !== "R0") {
-				const kRes = await fetchVerifiedResearchHourlyKlines(shortEx, cand.symbol, startMs, endMs, {
+				const kRes = await fetchVerifiedResearchHourlyKlines(shortEx, cand.symbol, entryMs, exitMs, {
 					fetcher: options.fetcher,
 					reserveBudget: options.reserveBudget,
 					nowMs,
@@ -1473,8 +1522,8 @@ export async function executeManifestHistoricalReplay(
 		maintenanceMarginRate,
 		feeBpsPerLeg,
 		stressShockBps,
-		entryTimestampMs: startMs,
-		exitTimestampMs: endMs,
+		entryTimestampMs: entryMs,
+		exitTimestampMs: exitMs,
 		weightsAudit: syncedWeightsAudit,
 		legs: computeLegs,
 		seriesAudits,

@@ -2203,14 +2203,16 @@ export class ArbAutoStrategyController {
 				) {
 					throw new ArbExecError("sizingInput 与候选标的或双腿交易所不一致，拒绝下发", 422, "sizing_candidate_mismatch");
 				}
-				const clampedSizing: SizingAlignInput = {
-					...si,
-					targetNotionalUsdt: String(evaluation.effectiveNotionalPerLegUsdt),
-				};
+				// A strategy can nominate a direction and budget only. The engine obtains independent execution inputs.
 				const plan = await this.engine.createExecutionPlan({
 					operatorId: params.principalId,
 					role: "auto_strategy",
-					sizingInput: clampedSizing,
+					request: {
+						economicSymbol: reconciledCandidate.economicSymbol.trim().toUpperCase(),
+						longExchange: reconciledCandidate.longExchange,
+						shortExchange: reconciledCandidate.shortExchange,
+						targetNotionalUsdt: String(evaluation.effectiveNotionalPerLegUsdt),
+					},
 				});
 				executionResult = await this.engine.submitOpenPosition({
 					operatorId: params.principalId,

@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { Client } from "@libsql/client";
+import { ensureReportStorage } from "./boardSchema";
 import { generateText } from "ai";
 import { z } from "zod";
 import { createOpenAIClient, readRuntimeLlmConfig } from "../../agents/llmConfig";
@@ -98,6 +99,8 @@ export type PortfolioAiLlmTransport = (params: {
 export interface PortfolioAnalyzerDeps {
 	signal?: AbortSignal;
 	db?: Pick<Client, "execute">;
+	/** Independent board workspace. db only supplies holdings and market context in the main app. */
+	boardDb?: Pick<Client, "execute">;
 	activeExchange?: MarketBoardExchange;
 	principalKey?: string;
 	llmTransport?: PortfolioAiLlmTransport;
@@ -371,7 +374,7 @@ function computeAtr14Pct(closedHourly: any[]): number | null {
 }
 
 function computeVolatilityParityWeights(
-	features: Array<{ symbol: string; atr14hPct: number | null }>,
+	features: Array<{ symbol: string; atr14hPct: number | null; pairVolatility72hPct?: number | null }>,
 	clusters: string[][],
 ): Map<string, number> {
 	const clusterSizeBySym = new Map<string, number>();
@@ -381,8 +384,9 @@ function computeVolatilityParityWeights(
 	const raw = new Map<string, number>();
 	let sum = 0;
 	for (const f of features) {
-		if (f.atr14hPct === null || !Number.isFinite(f.atr14hPct) || f.atr14hPct <= 0) continue;
-		const vol = Math.max(0.05, f.atr14hPct);
+		const risk = f.pairVolatility72hPct === undefined ? f.atr14hPct : f.pairVolatility72hPct;
+		if (risk === null || !Number.isFinite(risk) || risk <= 0) continue;
+		const vol = Math.max(0.05, risk);
 		const clusterPenalty = Math.sqrt(clusterSizeBySym.get(f.symbol) ?? 1);
 		const score = 1 / (vol * clusterPenalty);
 		raw.set(f.symbol, score);
@@ -451,7 +455,7 @@ function buildAnalysisPrompts(quant: DeterministicPortfolioQuantReport, customFo
 	const modeGuide: Record<PortfolioAiAnalysisMode, string> = {
 		rank: "【模式：横向强弱优选】从候选篮中排出操作优先级，区分真突破/高流动性龙头与高位衰竭(RSI4H>72或10日分位>0.9)/追高陷阱；对高波动暴涨标的优先建议 gtx 回调挂单而非市价追单。",
 		pair: "【模式：多空强弱配对对冲】寻找具备较高 72h 相关性但相对强弱明显分化的配对（Long 强势龙头 + Short 弱势跟跌），在 pairIdeas 中给出配对逻辑与风控失效条件，测算方向中性对冲思路。",
-		parity: "【模式：风险平价与资金配比】参考 volatilityParityWeightPct（基于 ATR 波动率倒数与 72h 相关簇惩罚）给出合理权重分配，严格警示 r>=0.75 高相关标的不可重复满仓押注同一贝塔。",
+		parity: "【模式：风险平价与资金配比】参考 volatilityParityWeightPct（单所使用 ATR，跨所使用等名义双腿 72h 收益差波动率，均计入相关簇惩罚）。跨所单腿指标不能代表组合敞口，缺失样本不得推断分散效果。",
 		funding: "【模式：资金费率拥挤度与避坑】重点评估 fundingAnnualizedPct 与 最近最多 90 次历史结算的费率 Z-Score（fundingCrowdingZ）：警示同向极度拥挤(|Z|>2)防踩踏，识别深度负费率潜在空头挤压机会。",
 		cross_arb: "【模式：跨三所资金费率套利排雷】结合 crossArbSummary（最优做多所/做空所、归一化年化差、回本天数 breakEvenDays、入场价差 entryPriceSpreadBps、结算周期错配 settlementMismatch）筛选需人工复核的研究候选（假设双腿中间价收敛、总费用 12bps，未计滑点，严禁承诺收益），并在 venueHint 标明「多X所/空Y所」，重点排雷流动性差、回本周期过长或费率易反转的伪套利币。",
 	};
@@ -515,46 +519,19 @@ function buildAnalysisPrompts(quant: DeterministicPortfolioQuantReport, customFo
 	return { system, prompt };
 }
 
-async function ensureReportsTable(db: Pick<Client, "execute">): Promise<void> {
-	await db.execute(`
-		CREATE TABLE IF NOT EXISTS market_board_ai_reports (
-			id TEXT PRIMARY KEY,
-			created_at TEXT NOT NULL,
-			scope TEXT NOT NULL,
-			mode TEXT NOT NULL,
-			symbols_json TEXT NOT NULL,
-			headline TEXT NOT NULL,
-			model TEXT,
-			llm_status TEXT NOT NULL,
-			report_json TEXT NOT NULL
-		)
-	`);
-}
-
-// A board page that only reads history must not initialize tables in the
-// trading database. Initialize lazily on the first completed analysis.
-const reportTables = new WeakMap<object, Promise<void>>();
-function ensureReportStorage(db: Pick<Client, "execute">) {
-	const ready = reportTables.get(db);
-	if (ready) return ready;
-	const init = ensureReportsTable(db).catch(error => {
-		reportTables.delete(db);
-		throw error;
-	});
-	reportTables.set(db, init);
-	return init;
-}
 
 async function persistPortfolioReport(db: Pick<Client, "execute">, report: PortfolioAiAnalysisReport): Promise<boolean> {
 	try {
+		if (!report.principalKey) return false;
 		await ensureReportStorage(db);
 		const headline = report.ai?.headline || `${report.symbols.join(" / ")} 量化组合预计算报告`;
 		await db.execute({
-			sql: `INSERT OR REPLACE INTO market_board_ai_reports
-				(id, created_at, scope, mode, symbols_json, headline, model, llm_status, report_json)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			sql: `INSERT INTO market_board_ai_reports
+				(id, principal_key, created_at, scope, mode, symbols_json, headline, model, llm_status, report_json)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			args: [
 				report.id,
+				report.principalKey,
 				report.createdAt,
 				report.scope,
 				report.mode,
@@ -567,10 +544,10 @@ async function persistPortfolioReport(db: Pick<Client, "execute">, report: Portf
 		});
 		// Keep bounded retention
 		await db.execute({
-			sql: `DELETE FROM market_board_ai_reports WHERE id NOT IN (
-				SELECT id FROM market_board_ai_reports ORDER BY created_at DESC LIMIT ?
+			sql: `DELETE FROM market_board_ai_reports WHERE principal_key = ? AND id NOT IN (
+				SELECT id FROM market_board_ai_reports WHERE principal_key = ? ORDER BY created_at DESC, rowid DESC LIMIT ?
 			)`,
-			args: [MAX_SAVED_REPORTS],
+			args: [report.principalKey, report.principalKey, MAX_SAVED_REPORTS],
 		});
 		return true;
 	} catch (err) {
@@ -582,13 +559,14 @@ async function persistPortfolioReport(db: Pick<Client, "execute">, report: Portf
 export async function listSavedPortfolioReports(
 	db: Pick<Client, "execute">,
 	limit = 15,
+	principalKey = "default",
 ): Promise<Array<{ id: string; createdAt: string; scope: string; mode: string; symbols: string[]; headline: string; model: string | null; llmStatus: string }>> {
 	try {
 		const safeLimit = Math.max(1, Math.min(30, Math.floor(limit)));
 		const res = await db.execute({
 			sql: `SELECT id, created_at, scope, mode, symbols_json, headline, model, llm_status
-				FROM market_board_ai_reports ORDER BY created_at DESC LIMIT ?`,
-			args: [safeLimit],
+				FROM market_board_ai_reports WHERE principal_key = ? ORDER BY created_at DESC, rowid DESC LIMIT ?`,
+			args: [principalKey, safeLimit],
 		});
 		return res.rows.map((r) => ({
 			id: String(r.id),
@@ -608,14 +586,16 @@ export async function listSavedPortfolioReports(
 export async function getSavedPortfolioReport(
 	db: Pick<Client, "execute">,
 	id: string,
+	principalKey = "default",
 ): Promise<PortfolioAiAnalysisReport | null> {
 	try {
 		const res = await db.execute({
-			sql: "SELECT report_json FROM market_board_ai_reports WHERE id = ?",
-			args: [id],
+			sql: "SELECT report_json FROM market_board_ai_reports WHERE id = ? AND principal_key = ?",
+			args: [id, principalKey],
 		});
 		if (!res.rows.length) return null;
-		return JSON.parse(String(res.rows[0].report_json)) as PortfolioAiAnalysisReport;
+		const report = JSON.parse(String(res.rows[0].report_json)) as PortfolioAiAnalysisReport;
+		return report.principalKey === principalKey ? report : null;
 	} catch {
 		return null;
 	}
@@ -624,12 +604,14 @@ export async function getSavedPortfolioReport(
 export async function deleteSavedPortfolioReport(
 	db: Pick<Client, "execute">,
 	id: string,
+	principalKey = "default",
 ): Promise<boolean> {
 	try {
 		const res = await db.execute({
-			sql: "DELETE FROM market_board_ai_reports WHERE id = ?",
-			args: [id],
+			sql: "DELETE FROM market_board_ai_reports WHERE id = ? AND principal_key = ?",
+			args: [id, principalKey],
 		});
+		if (!res.rowsAffected) return false;
 		const reports = caches.get(db);
 		if (reports) {
 			for (const [key, value] of reports) if (value.report.id === id) reports.delete(key);
@@ -711,6 +693,11 @@ function buildQuantCoverage(
 		if (!f.atr14hPct) {
 			missing.push("atr14hPct");
 			affected.add("volatilityParityWeightPct");
+		}
+		if (f.pairVolatility72hPct === null) {
+			missing.push("pairVolatility72hPct");
+			affected.add("volatilityParityWeightPct");
+			affected.add("correlation");
 		}
 		if (mode === "cross_arb" && !f.crossArbSummary) {
 			missing.push("crossArbSummary");
@@ -911,8 +898,16 @@ export async function computeBoardPortfolioQuant(
 		validUntil.set(symbol, Math.min(quoteDeadline(row), ...legs.map(leg => leg ? quoteDeadline(leg) : 0)));
 	}
 	const jobs = new Map<string, MarketBoardRow>();
-	const seriesKey = (row: MarketBoardRow) => row.exchange + ":" + row.symbol;
-	for (const row of candidates.values()) if (row) jobs.set(seriesKey(row), row);
+	const seriesKey = (row: MarketBoardRow) => [row.exchange, row.assetClass, row.contract || row.symbol].join(":");
+	const fundingKeys = new Set<string>();
+	for (const [sym, row] of candidates) {
+		if (!row) continue;
+		jobs.set(seriesKey(row), row);
+		fundingKeys.add(seriesKey(row));
+		const pair = request.scope === "cross" && lockedCrossBySym.get(sym);
+		const short = pair && venueRow(pair.shortExchange, sym);
+		if (short) jobs.set(seriesKey(short), short);
+	}
 	for (const held of activeHoldings) {
 		const row = venueRow(activeExchange, held.symbol);
 		if (row) jobs.set(seriesKey(row), row);
@@ -925,7 +920,7 @@ export async function computeBoardPortfolioQuant(
 			const sym = row.symbol;
 			const [candles, hist] = await Promise.all([
 				readCandles(row.exchange, sym).catch(() => []),
-				candidates.get(sym) === row ? readFundingHist(row.exchange, sym).catch(() => []) : Promise.resolve([]),
+				fundingKeys.has(seriesKey(row)) ? readFundingHist(row.exchange, sym).catch(() => []) : Promise.resolve([]),
 			]);
 			if (deps.signal?.aborted) return;
 			if (candles.length) candlesBySym.set(seriesKey(row), candles);
@@ -951,9 +946,25 @@ export async function computeBoardPortfolioQuant(
 	}
 
 	const corrSeriesMap = new Map<string, CorrelationSeries>();
+	const pairedVolatility = new Map<string, number>();
 	for (const [sym, row] of candidates) {
 		const series = row && byContract.get(seriesKey(row));
-		if (series) corrSeriesMap.set(sym, series);
+		if (!series) continue;
+		if (request.scope !== "cross") {
+			corrSeriesMap.set(sym, series);
+			continue;
+		}
+		// Equal notional per leg, normalized by gross exposure. correlationSeries
+		// already enforces the same 73 consecutive closed hourly prices per leg.
+		const pair = lockedCrossBySym.get(sym);
+		const shortRow = pair && venueRow(pair.shortExchange, sym);
+		const short = shortRow && byContract.get(seriesKey(shortRow));
+		if (!short || series.end !== short.end || series.returns.length !== short.returns.length) continue;
+		const returns = series.returns.map((v, i) => (v - short.returns[i]) / 2);
+		const mean = returns.reduce((s, r) => s + r, 0) / returns.length;
+		const variance = returns.reduce((s, r) => s + (r - mean) ** 2, 0) / (returns.length - 1);
+		pairedVolatility.set(sym, Number((100 * Math.sqrt(variance)).toFixed(6)));
+		corrSeriesMap.set(sym, { end: series.end, hash: `${series.hash}:${short.hash}`, returns });
 	}
 	const correlation = computeCorrelationMatrix(resolvedSymbols, corrSeriesMap);
 
@@ -1040,6 +1051,7 @@ export async function computeBoardPortfolioQuant(
 			rsi4h: htf?.rsi4h ?? null,
 			rangePos10d: closedHourly.length >= 240 ? htf?.rangePos10d ?? null : null,
 			atr14hPct,
+			...(request.scope === "cross" ? { pairVolatility72hPct: pairedVolatility.get(sym) ?? null } : {}),
 			vpPosition: summarizeVp(vp),
 			flowBias: summarizeFlow(flow as any),
 			crossArbSummary: arb && (arb.annualizedSpreadPct !== null || arb.entryPriceSpreadBps !== null)
@@ -1065,16 +1077,16 @@ export async function computeBoardPortfolioQuant(
 	const overlaps: HoldingOverlapItem[] = [];
 	if (request.includeHoldings && activeHoldings.length > 0) {
 		for (const sym of resolvedSymbols) {
-			const candDir: "long" | "short" | "neutral" =
-				request.scope === "cross" ? "neutral" : "neutral";
+			const paired = request.scope === "cross";
 			for (const held of activeHoldings) {
 				const heldRow = venueRow(activeExchange, held.symbol);
 				const same = sym === held.symbol && !!heldRow && !!candidates.get(sym);
-				const r = same ? 1 : pearsonSeries(corrSeriesMap.get(sym), heldRow && byContract.get(seriesKey(heldRow)));
+				const r = !paired && same && candidates.get(sym)?.exchange === activeExchange
+					? 1 : pearsonSeries(corrSeriesMap.get(sym), heldRow && byContract.get(seriesKey(heldRow)));
 				const highOverlap = same || (r !== null && Math.abs(r) >= CORR_THRESHOLD);
 				const signedOverlap =
-					r !== null && candDir !== "neutral"
-						? Number(((candDir === "long" ? 1 : -1) * (held.side === "long" ? 1 : -1) * r).toFixed(3))
+					r !== null && paired
+						? Number(((held.side === "long" ? 1 : -1) * r).toFixed(3))
 						: null;
 				overlaps.push({
 					candidateSymbol: sym,
@@ -1082,7 +1094,7 @@ export async function computeBoardPortfolioQuant(
 					heldSide: held.side,
 					correlation72h: r,
 					highOverlap,
-					candidateDirection: candDir,
+					candidateDirection: "neutral",
 					signedOverlap,
 				});
 			}
@@ -1160,7 +1172,8 @@ export async function analyzeBoardPortfolio(
 	const holdings = parsed.includeHoldings ? await whileConnected(
 		readBoardHoldings(deps.db, activeExchange, parsed.assetClass ?? "crypto_perp"), deps.signal,
 	) : [];
-	const owner = deps.db ?? withoutDb;
+	const boardDb = deps.boardDb ?? deps.db;
+	const owner = boardDb ?? withoutDb;
 	const reportCache: ReportCache = caches.get(owner) ?? new Map();
 	caches.set(owner, reportCache);
 	const preCacheKey = buildPortfolioCacheKey({
@@ -1341,8 +1354,8 @@ export async function analyzeBoardPortfolio(
 		principalKey,
 	};
 
-	if (deps.db) {
-		const saved = await whileConnected(persistPortfolioReport(deps.db, report), deps.signal);
+	if (boardDb) {
+		const saved = await whileConnected(persistPortfolioReport(boardDb, report), deps.signal);
 		if (!saved) {
 			storageFailed = true;
 			report.storageFailed = true;

@@ -21,6 +21,7 @@ import {
 	validateFrozenStrategyRule,
 } from "./autoStrategy";
 import { ArbExecError, type ArbExecutionEngine } from "./executionEngine";
+import { parseExecutionRequest } from "./executionSizing";
 import { IpcHmacVerifier, StepUpAuthError } from "./stepUpAuth";
 import type {
 	ArbAccountProofInput,
@@ -74,7 +75,7 @@ function okEnvelope(c: Context, data: unknown, status: 200 | 201 | 202 = 200, re
 		requestId: `req_${randomUUID().slice(0, 12)}`,
 		contractVersion: 2,
 		asOf: Date.now(),
-		coverage: "complete",
+		coverage: reasonCodes.includes("accounting_incomplete") ? "partial" : "complete",
 		reasonCodes,
 		data,
 	}, status);
@@ -316,18 +317,13 @@ export function createArbExecServerApp(options: ArbExecServerOptions) {
 	app.post("/positions/preview", async (c) => {
 		try {
 			const body = parseBody(c);
-			if (!body.sizingInput || typeof body.sizingInput !== "object" || Array.isArray(body.sizingInput)) {
-				throw new ArbExecError("缺少合法的 sizingInput 对象", 400, "invalid_sizing_input");
-			}
-			const si = body.sizingInput as Record<string, unknown>;
-			if (!si.longSpec || typeof si.longSpec !== "object" || !si.shortSpec || typeof si.shortSpec !== "object") {
-				throw new ArbExecError("sizingInput 缺少 longSpec 或 shortSpec", 400, "invalid_sizing_specs");
+			if (body.planOrigin === "paper_only") {
+				throw new ArbExecError("纸面套利计划禁止提交至隔离执行服务", 422, "paper_plan_not_executable");
 			}
 			const plan = await engine.createExecutionPlan({
 				operatorId: getActor(c),
 				role: "operator",
-				planOrigin: typeof body.planOrigin === "string" ? body.planOrigin : undefined,
-				sizingInput: body.sizingInput as never,
+				request: parseExecutionRequest(body),
 			});
 			return okEnvelope(c, plan);
 		} catch (err) {
@@ -394,9 +390,10 @@ export function createArbExecServerApp(options: ArbExecServerOptions) {
 		try {
 			const body = parseBody(c);
 			const pos = await engine.reconcilePosition(c.req.param("id"), {
-				finalizeAccountingIfClean: Boolean(body.finalizeAccountingIfClean),
+				finalizeAccountingIfClean: body.finalizeAccountingIfClean === true,
 			});
-			return okEnvelope(c, pos);
+			const partial = pos.accountingCoverage && !Object.values(pos.accountingCoverage).every(Boolean);
+			return okEnvelope(c, pos, 200, partial ? ["accounting_incomplete"] : []);
 		} catch (err) {
 			return errorEnvelope(c, err);
 		}
