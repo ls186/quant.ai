@@ -434,8 +434,8 @@ async function computeSnapshot(query: MarketBoardQuery, options: BoardContext): 
 			const arbBoard: "cross_arb" | "cross_spread" = board === "cross_spread" ? "cross_spread" : "cross_arb";
 			const viewMode = query.viewMode === "curated" ? "curated" as const : "raw" as const;
 			const effectiveQuery = { ...query, scope: "cross" as const, board: arbBoard, viewMode };
-			const now = Date.now();
-			const rankedCross = await rankCrossBoardUniverse(all, arbBoard, effectiveQuery, heldSymbols, now);
+			const rankedCross = await rankCrossBoardUniverse(all, arbBoard, effectiveQuery, heldSymbols, Date.now());
+			const now = rankedCross.evaluatedAt;
 			const filterHash = computeFilterHash(effectiveQuery);
 			const sorted = rankedCross.ranked.map((it) => it.row);
 
@@ -740,7 +740,7 @@ async function rankCrossBoardUniverse(
 		return { ...result, ranked };
 	}
 	await nextRankingTurn();
-	return rankCrossField(sharedCrossRows(all, { ...effectiveQuery, board: arbBoard, heldSymbols }), effectiveQuery);
+	return { ...rankCrossField(sharedCrossRows(all, { ...effectiveQuery, board: arbBoard, heldSymbols }), effectiveQuery), evaluatedAt: now };
 }
 
 /**

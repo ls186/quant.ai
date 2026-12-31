@@ -134,9 +134,7 @@ export function rankCrossField(baseRows: CrossExchangeArbRow[], effectiveQuery: 
 // query filters never enter the shared price/fee scenario computations.
 export function buildDirectedUniverse(sources: PublicRows, query: CrossQuery, now: number) {
 	const instruments = new Map<string, Map<MarketBoardExchange, MarketBoardRow>>();
-	let expiresAt = Number.POSITIVE_INFINITY;
 	for (const venue of Object.keys(sources) as MarketBoardExchange[]) {
-		expiresAt = Math.min(expiresAt, rankingExpiresAt(sources[venue], now));
 		for (const row of sources[venue]) {
 			if (row.assetClass !== "crypto_perp" || row.exchange !== venue) continue;
 			const byVenue = instruments.get(row.symbol) ?? new Map();
@@ -146,6 +144,9 @@ export function buildDirectedUniverse(sources: PublicRows, query: CrossQuery, no
 	}
 	const compare = directedComparator(query.board);
 	const groups: DirectedRow[][] = [];
+	// An isolated or skewed quote cannot change any direction as it ages.
+	// Include every eligible leg before filtering, including off-screen alternatives.
+	const participating = new Set<MarketBoardRow>();
 	for (const [symbol, legs] of instruments) {
 		if (legs.size < 2) continue;
 		const venues: CrossExchangeArbRow["venues"] = {};
@@ -156,6 +157,8 @@ export function buildDirectedUniverse(sources: PublicRows, query: CrossQuery, no
 				if (long === short) continue;
 				const pair = evaluateDirectedPair(long, short, query.board === "cross_spread", now, venues);
 				if (!pair) continue;
+				participating.add(long);
+				participating.add(short);
 				const candidateKey = `cross:${symbol}:${long.exchange}->${short.exchange}:${query.board}`;
 				if (query.viewMode === "curated") {
 					pair.curated = evaluateCuratedCrossCandidate(pair, long, short, query.board, now);
@@ -165,7 +168,7 @@ export function buildDirectedUniverse(sources: PublicRows, query: CrossQuery, no
 		}
 		if (pairs.length) groups.push(pairs.sort(compare));
 	}
-	return { groups, evaluatedAt: now, expiresAt };
+	return { groups, evaluatedAt: now, expiresAt: rankingExpiresAt([...participating], now) };
 }
 
 export type DirectedUniverse = ReturnType<typeof buildDirectedUniverse>;

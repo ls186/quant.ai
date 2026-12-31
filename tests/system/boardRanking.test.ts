@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createMarketBoardRoutes } from "../../src/api/marketBoardRoutes";
 import { evaluateDirectedPair, getMarketBoardSnapshot, previewBoardPreset } from "../../src/services/marketBoards/boardEngine";
 import { buildDirectedUniverse, canReuseRanking, selectDirectedUniverse } from "../../src/services/marketBoards/crossRanking";
+import { BoardBusyError, rankInWorker } from "../../src/services/marketBoards/rankingWorkerClient";
 import { evaluateCuratedCrossCandidate } from "../../src/services/marketBoards/curatedEngine";
 import { computeBoardPortfolioQuant } from "../../src/services/marketBoards/portfolioAnalyzer";
 import { clearSelectionStore, buildInstrumentRef, lookupSelection, promoteSelection, registerCrossRowSelection,
@@ -143,6 +144,70 @@ async function testCacheBoundaries() {
 		Date.now = () => now + 1;
 		assert.equal((await getMarketBoardSnapshot(query)).totalMatched, 0, "no extra second of stale quotes");
 	}
+}
+
+function testOnlyPairedLegsExpireRanking() {
+	const tail = { observedAt: now - 40_000, bookAt: now - 40_000 };
+	const sources = {
+		binance: [quote("binance"), quote("binance", "ONLY", tail), quote("binance", "SKEW", tail)],
+		okx: [quote("okx"), quote("okx", "SKEW")],
+		gate: [quote("gate", "BTC", tail)],
+	};
+	const universe = buildDirectedUniverse(sources, cross, now);
+	assert.equal(universe.groups.length, 1);
+	assert.equal(universe.groups[0].length, 2);
+	assert.equal(universe.expiresAt, now + 40_001, "unpaired, skewed and unusable third legs cannot expire the result");
+	sources.okx.push(quote("okx", "ONLY", tail));
+	assert.equal(buildDirectedUniverse(sources, cross, now).expiresAt, now + 1, "even the last valid pair must expire on time");
+}
+
+async function testExpiryDuringRanking() {
+	const funding = { ...cross, board: "cross_arb" } as const;
+	const sources = {
+		binance: [quote("binance"), quote("binance", "NEAR", { observedAt: now - 40_000, bookAt: now - 40_000 })],
+		okx: [quote("okx"), quote("okx", "NEAR", { observedAt: now - 40_000, bookAt: now - 40_000 })],
+		gate: [quote("gate", "BTC", { nextFundingTimeMs: now + 1 })],
+	};
+	// Freeze the time of delivery just beyond the original deadline, without sleeping.
+	const responses = Promise.all([rankInWorker(sources, cross, now), rankInWorker(sources, funding, now)]);
+	Date.now = () => now + 1;
+	const [price, rates] = await responses;
+	for (const result of [price, rates]) {
+		assert.equal(result.evaluatedAt, now + 1);
+		assert.equal(result.totalRows, 1);
+		assert.equal(result.ranked[0].symbol, "BTC");
+		assert.equal(result.ranked[0].row.curated?.quoteAgeMs, 1);
+	}
+	const best = rates.ranked[0].row;
+	assert.equal(best.curated?.alternateDirections?.length, 1);
+	assert.ok([best, ...required(best.curated?.alternateDirections)].every(r => r.longExchange !== "gate" && r.shortExchange !== "gate"));
+}
+
+async function testQueuedRankingClock() {
+	const sources = { binance: [quote("binance")], okx: [quote("okx")], gate: [] };
+	const jobs = Array.from({ length: 8 }, (_, i) => rankInWorker(sources, { ...cross, minVolume24h: i }, now));
+	Date.now = () => now + 200;
+	const [head, ...queued] = await Promise.all(jobs);
+	assert.equal(head.evaluatedAt, now);
+	for (const result of queued) {
+		assert.equal(result.evaluatedAt, now + 200, "do not rewind the shared ranking clock for queued queries");
+		assert.equal(result.ranked[0].row.curated?.quoteAgeMs, 200);
+	}
+}
+
+async function testStaleRetryIsBounded() {
+	const sources = {
+		binance: [quote("binance", "FIRST", { nextFundingTimeMs: now + 1 }), quote("binance", "SECOND", { nextFundingTimeMs: now + 2 })],
+		okx: [quote("okx", "FIRST"), quote("okx", "SECOND")],
+		gate: [],
+	};
+	const query = { ...cross, board: "cross_arb" } as const;
+	const first = rankInWorker(sources, query, now);
+	let deliveries = 0;
+	Date.now = () => now + Math.min(++deliveries, 2);
+	await assert.rejects(first, BoardBusyError, "a second expiry must not send stale rows or keep retrying");
+	Date.now = () => now + 2;
+	assert.equal((await rankInWorker(sources, query, now + 2)).totalRows, 0);
 }
 
 async function testAlternateReceipts() {
@@ -340,6 +405,7 @@ async function testPairedRisk() {
 
 let failures = 0;
 for (const check of [testFrozenQuote, testNextEventOnly, testWholeUniverse, testFormulaDirection, testYieldAndExpiry, testCacheBoundaries,
+	testOnlyPairedLegsExpireRanking, testExpiryDuringRanking, testQueuedRankingClock, testStaleRetryIsBounded,
 	testAlternateReceipts, testSharedPublicFrame, testCuratedHeartbeat, testSingleVenueBurst, testSharedRawPrices, testConnectionCapacity, testHeldFunding, testPairedRisk]) {
 	try {
 		Date.now = () => now;
