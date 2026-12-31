@@ -25,7 +25,7 @@ import { pendingPositionCycleOrders } from "../scanner/utils/pendingPositionCycl
 import { readProvisionalRestingOrderStop } from "./restingLimitOrderService";
 import { filterOutTokenizedStockExchangePositions } from "./tokenizedStockOrderOwnership";
 import { assertNativeProtectionPointers, closeNativeProtectionJournal, initNativeProtectionJournal, nativeProtectionPrefix, newNativeProtectionId, prepareNativeProtection, recordVerifiedExternalNativeProtection, saveNativeProtection, restoreFlatProtectionPointers } from "./nativeProtectionJournal";
-import { missingBinanceStop, reconcileFlatBinanceSubmission, restoreVisibleNativeStops } from "./nativeProtectionCleanup";
+import { isAlreadyGoneProtectiveCancelError, missingBinanceStop, reconcileFlatBinanceSubmission, restoreVisibleNativeStops } from "./nativeProtectionCleanup";
 import { requestNativeReduction } from "./nativeProtectionReduction";
 import { syncAllCryptoNativeTakeProfits } from "./nativeTakeProfit";
 import { isExternalObserveOnlyPosition, isUsEquityExchangeSymbol } from "./externalPositionPolicy";
@@ -459,7 +459,13 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
     };
     let details = await read();
     if (details.active) {
-      await client.cancelProtectiveStop!(contract, id);
+      let cancelErr: unknown = null;
+      try {
+        await client.cancelProtectiveStop!(contract, id);
+      } catch (err) {
+        if (!isAlreadyGoneProtectiveCancelError(err)) throw err;
+        cancelErr = err;
+      }
       const retryDelaysMs = [300, 500, 800, 1200];
       for (let attempt = 0; attempt <= retryDelaysMs.length; attempt++) {
         try {
@@ -489,7 +495,10 @@ async function syncNativeProtection(db: Client, client: IExchangeClient, opening
           await new Promise((resolve) => setTimeout(resolve, retryDelaysMs[attempt]));
         }
       }
-      if (details.active) throw new Error(`原生保护撤单尚未确认: ${contract}:${id}`);
+      if (details.active) {
+        if (cancelErr) throw cancelErr;
+        throw new Error(`原生保护撤单尚未确认: ${contract}:${id}`);
+      }
     }
     await closeNativeProtectionJournal(db, environment, details);
   };
