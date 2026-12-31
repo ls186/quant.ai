@@ -299,6 +299,8 @@
 			live_env_gate_closed: "服务端实盘未授权",
 			max_concurrent_resting_orders: "活动挂单已满",
 			resting_limit_disabled: "限价挂单已关闭",
+			equity_proxy_stop_cooldown: "跨市场残差同向止损冷却中（6 小时）",
+			equity_proxy_cooldown_unavailable: "跨市场残差止损记录待核验",
 			xsec_capacity_or_pair_unavailable: "横截面挂单额度不足或缺少配对标的",
 			xsec_waiting_receipts: "横截面挂单待结算",
 			xsec_quantity_mismatch: "横截面持仓与委托数量不符",
@@ -1019,7 +1021,7 @@
 		if (!raw) return "";
 		const text = String(raw).trim();
 		return text.replace(
-			/\b(max_concurrent_positions|already_resting|already_held|sector_limit_exceeded|spread_too_wide|below_min_notional|depth_insufficient|session_closed|overnight_entries_disabled|pre_weekend_guard|premarket_gate_paused|premarket_event_symbol_blocked|premarket_macro_bias_blocked|premarket_stock_htf_blocked|context_no_new_position|context_event_risk_high|insufficient_available_cash|reference_required|reference_deviation_too_wide|module_disabled|live_gate_closed|live_env_gate_closed|max_concurrent_resting_orders|resting_limit_disabled|xsec_capacity_or_pair_unavailable|invalid_passive_limit_price|limit_too_far|session_disallows_new_entries|llm_call_failed)\b/g,
+			/\b(max_concurrent_positions|already_resting|already_held|sector_limit_exceeded|spread_too_wide|below_min_notional|depth_insufficient|session_closed|overnight_entries_disabled|pre_weekend_guard|premarket_gate_paused|premarket_event_symbol_blocked|premarket_macro_bias_blocked|premarket_stock_htf_blocked|context_no_new_position|context_event_risk_high|insufficient_available_cash|reference_required|reference_deviation_too_wide|module_disabled|live_gate_closed|live_env_gate_closed|max_concurrent_resting_orders|resting_limit_disabled|equity_proxy_stop_cooldown|equity_proxy_cooldown_unavailable|xsec_capacity_or_pair_unavailable|invalid_passive_limit_price|limit_too_far|session_disallows_new_entries|llm_call_failed)\b/g,
 			(code) => budgetReasonLabel(code),
 		);
 	}

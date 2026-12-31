@@ -1329,6 +1329,8 @@ window.QuantEnglish = Object.freeze({
     '服务端实盘未授权': 'Server Live Gate Off',
     '活动挂单已满': 'Max Resting Orders',
     '限价挂单已关闭': 'Resting Limit Off',
+    '跨市场残差同向止损冷却中（6 小时）': 'BTC proxy cooldown after a same-side stop (6 hours)',
+    '跨市场残差止损记录待核验': 'BTC proxy stop history pending verification',
     '横截面挂单额度不足或缺少配对标的': 'Insufficient order capacity or no matching opposite leg',
     '横截面挂单待结算': 'Awaiting order settlement',
     '横截面持仓与委托数量不符': 'Order and position sizes differ',

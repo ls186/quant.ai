@@ -147,6 +147,62 @@ try {
 	assert(!alignedProxy(bars, bars, now));
 	await change("observe");
 	const before = await capture({ client, nowMs: now });
+	// The close receipt may only carry the execution scope. Recover the strategy
+	// from the closed position and guard both the planner and the execution path.
+	const stopAt = Date.now() - 60_000;
+	const {quantEnvironment} = await import("../../src/quant/environment");
+	const scope = quantEnvironment().id;
+	const trading = await import("../../src/services/tokenizedStockContractTradingService");
+	const stop = async (source: string, meta: object, at = stopAt) => {
+		await db.execute({
+			sql: `INSERT INTO tokenized_stock_contract_trades
+				(position_id,timestamp,symbol,contract,side,type,quantity,price,margin_usdt,notional_usdt,leverage,source,metadata_json)
+				VALUES ('proxy-stop',?,'COINUSDT','COIN_USDT','long','close',1,91,45.5,91,2,?,?)`,
+			args:[new Date(at).toISOString(), source, JSON.stringify(meta)],
+		});
+	};
+	await db.execute({
+		sql: `INSERT INTO tokenized_stock_contract_positions
+			(position_id,asset_class,symbol,contract,side,status,leverage,quantity,entry_price,mark_price,margin_usdt,notional_usdt,stop_loss,opened_at,updated_at,source,metadata_json)
+			VALUES ('proxy-stop','tokenized_equity_derivative','COINUSDT','COIN_USDT','long','CLOSED',2,0,95,91,0,0,91,?,?,'us_equity_quant_ai:crypto_proxy_zscore:gtx',?)`,
+		args: [new Date(stopAt - H).toISOString(), new Date(stopAt).toISOString(),
+			JSON.stringify({strategy:"crypto_proxy_zscore", executionMode:"dry_run", executionEnvironment:scope})],
+	});
+	await stop("native_stop_triggered", {executionMode:"dry_run", executionEnvironment:scope});
+	const proxyRisk = async (side:"long"|"short", strategy="crypto_proxy_zscore") =>
+		(await trading.evaluateTokenizedStockContractRisk({
+			strategy, symbol:"COINUSDT", side, marginUsdt:10, leverage:2, confidence:0.8,
+			market:{price:95, bid:94.99, ask:95.01, markPrice:95, referencePrice:95, depthUsdt:1e5},
+		})).reasons.map(x=>x.reasonCode);
+	assert((await proxyRisk("long")).includes("equity_proxy_stop_cooldown"));
+	assert(!(await proxyRisk("short")).includes("equity_proxy_stop_cooldown"));
+	assert(!(await proxyRisk("long", "xsec_momentum")).includes("equity_proxy_stop_cooldown"));
+	const {readProxyStops, proxyStopBlock} = await import("../../src/services/equityProxyCooldown");
+	const clearStops = async () => db.execute("DELETE FROM tokenized_stock_contract_trades WHERE position_id='proxy-stop'");
+	const stopped = async (t = stopAt + 60_000) => proxyStopBlock(await readProxyStops(db, "dry_run", scope, t),"COINUSDT","long");
+	assert.equal(await stopped(stopAt+6*H-1),"equity_proxy_stop_cooldown");
+	assert.equal(await stopped(stopAt+6*H),undefined);
+	assert.equal(await stopped(stopAt-1),undefined);
+	assert.equal(proxyStopBlock(await readProxyStops(db, "live", scope, stopAt+H),"COINUSDT","long"),undefined);
+	assert.equal(proxyStopBlock(await readProxyStops(db, "dry_run", "other", stopAt+H),"COINUSDT","long"),undefined);
+	await clearStops();
+	await stop("native_take_profit", {note:"stop_loss",reason:"stop_loss"});
+	await stop("equity_take_profit", {source:"equity_stop_loss"});
+	await stop("exchange_external_close",{});
+	assert.equal(await stopped(),undefined);
+	await stop("equity_stop_loss",{});
+	assert.equal(await stopped(),"equity_proxy_stop_cooldown");
+	await clearStops();
+	await stop("planner", {reason:"stop_loss"});
+	assert.equal(await stopped(),"equity_proxy_stop_cooldown");
+	await clearStops();
+	await stop("native_stop_triggered", {executionMode:"live", executionEnvironment:"fixture-live"});
+	assert.equal(proxyStopBlock(await readProxyStops(db,"live","fixture-live",stopAt+H),"COINUSDT","long"),"equity_proxy_stop_cooldown");
+	assert.equal(await stopped(),undefined);
+	await clearStops();
+	await db.execute("DELETE FROM tokenized_stock_contract_positions WHERE position_id='proxy-stop'");
+	const unavailable=await readProxyStops({execute:async()=>{throw Error("offline")}}, "live", scope, stopAt);
+	assert.equal(proxyStopBlock(unavailable,"COINUSDT","long"),"equity_proxy_cooldown_unavailable");
 	const control = reads.length;
 	assert.equal(
 		before.candidates.length,
@@ -193,6 +249,16 @@ try {
 	// most recent ranking in the same close window can settle that day's fills.
 	const planner = await import("../../src/services/tokenizedStockPortfolioPlanner");
 	await planner.listTokenizedStockCycles(1);
+	const cap=after.xsecCapacity!;
+	assert.equal(cap.maxConcurrentPositions,Math.max(6,after.account.maxConcurrentPositions));
+	assert.equal(cap.remainingPositionSlots,cap.maxConcurrentPositions);
+	assert(cap.remainingMarginUsdt>=350);
+	assert.equal(cap.targetShortfall,0);
+	const modelInput=planner.buildUsEquityPortfolioPrompt(after);
+	assert(modelInput.includes('"xsecCapacity"'));
+	assert(modelInput.includes('"xsecBatchSymbols"'));
+	assert(ranked.filter(c=>c.budget.ok).every(c=> c.xsecBatchSymbols?.length && c.xsecBatchSymbols.length%2===0));
+
 	const atClose = now + H / 2;
 	const settled = {
 		...after, asOf: atClose, asOfIso: new Date(atClose).toISOString(), executionMode: "testnet" as const,
@@ -269,6 +335,32 @@ try {
 	const missingShort = await capture({client,nowMs:now});
 	const repair = missingShort.candidates.filter(c=>c.quantSignal?.strategy==="xsec_momentum" && c.budget.ok);
 	assert(repair.length > 0 && repair.every(c=>c.side==="short"),"only the missing side can lead a repair");
+	assert(repair.every(c=>c.xsecBatchSymbols?.length===1));
+	const pairedShort=repair[0];
+	const hold = async (id:string,symbol:string,side:string,strategy:string,margin:number) => {
+		await db.execute({sql: `INSERT INTO tokenized_stock_contract_positions
+			(position_id,asset_class,symbol,contract,side,status,leverage,quantity,entry_price,mark_price,margin_usdt,notional_usdt,stop_loss,opened_at,updated_at,source,metadata_json)
+			VALUES (?, 'tokenized_equity_derivative',?,?,?,'OPEN',2,1,100,100,?,20,?,?,?, ?,?)`,
+			args:[id,symbol,symbol.replace("USDT","_USDT"),side,margin,side==="long"?90:110,
+				after.asOfIso,after.asOfIso,"us_equity_quant:"+strategy,JSON.stringify({executionMode:"dry_run",strategy,requestedEntryQuantity:1})]});
+	};
+	await hold("pair-short",pairedShort.symbol,"short","xsec_momentum",6);
+	await hold("unrelated","OTHERUSDT","long","crypto_proxy_zscore",10.5843);
+	const second = await capture({client,nowMs:now});
+	assert.equal(second.account.openCount,3);
+	assert.equal(second.xsecCapacity?.remainingPositionSlots,3);
+	assert.equal(second.xsecCapacity?.targetShortfall,1);
+	assert.equal(second.xsecCapacity?.maxBalancedTargetLegs,4);
+	assert.equal(second.xsecCapacity?.remainingMarginUsdt,323.4157);
+	assert(second.candidates.some(c=> c.budget.ok && c.xsecBatchSymbols?.length===2));
+	assert(planner.buildUsEquityPortfolioPrompt(second).includes('"remainingPositionSlots":3'));
+	await hold("other-a","OTHER1USDT","long","ibs_rsi2_daily",1);
+	await hold("other-b","OTHER2USDT","long","ibs_rsi2_daily",1);
+	const odd=await capture({client,nowMs:now});
+	assert.equal(odd.xsecCapacity?.remainingPositionSlots,1);
+	assert(!odd.candidates.some(c=>c.quantSignal?.strategy==="xsec_momentum"&&c.budget.ok));
+	await db.execute("DELETE FROM tokenized_stock_contract_positions WHERE position_id IN ('pair-short','unrelated','other-a','other-b')");
+
 	await db.execute("DELETE FROM tokenized_stock_contract_positions WHERE position_id='partial'");
 	await db.execute(`INSERT INTO tokenized_stock_contract_positions
 	(position_id,asset_class,symbol,contract,side,status,leverage,quantity,entry_price,mark_price,margin_usdt,notional_usdt,stop_loss,opened_at,updated_at,source)
