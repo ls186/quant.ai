@@ -87,10 +87,11 @@ export async function assertPaperAccountAdmission(db:Pick<Client,"execute">,proo
     throw new Error("paper_account_config_changed: 账户配置在观察后变化");
   const marks=[...new Map(account.valuation.positions.filter(p=>p.status==="open").map(p=>[p.mark.contract,p.mark as MarkPriceObservation])).values()];
   const input={source:proof.source,initialEquity:account.initialEquity,marks,observedAt:account.observedAt};
-  const captured=await valuePaperAccount(db,input);
-  if(captured.digest!==account.valuation.digest)throw new Error("paper_account_ledger_changed: 持仓、费用或资金费在观察后变化");
-  // Revalidate mark/funding ages at the actual commit clock, not only the recorded clock.
-  const current=await valuePaperAccount(db,{...input,observedAt:now});
+  // Re-read the ledger in this write transaction once. Both clocks must accept the same evidence.
+  // With the marks fixed, only the timestamp changes in the verified valuation at the later clock.
+  const {digest,...current}=await valuePaperAccount(db,input,now);
+  if(digest!==account.valuation.digest)throw new Error("paper_account_ledger_changed: 持仓、费用或资金费在观察后变化");
+  const valuationDigest=paperAccountHash({...current,observedAt:now});
   const order=proof.order;
   if(!order.symbol||!["long","short"].includes(order.side)||![order.entry,order.quantity,order.margin].every(n=>Number.isFinite(n)&&n>0)||
     !Number.isFinite(order.feeBps)||order.feeBps<0)throw new Error("paper_account_order: 拟开仓数量、保证金或费用无效");
@@ -113,7 +114,7 @@ export async function assertPaperAccountAdmission(db:Pick<Client,"execute">,proo
   };
   const validUntil=Math.min(...Object.values(limits));
   const limiter=(Object.keys(limits) as (keyof typeof limits)[]).find(k=>limits[k]===validUntil);
-  const result={protocol:1,source:proof.source,checkedAt:now,validUntil,environmentDigest:environment,accountDigest:account.digest,valuationDigest:current.digest,
+  const result={protocol:1,source:proof.source,checkedAt:now,validUntil,environmentDigest:environment,accountDigest:account.digest,valuationDigest,
     observedAt:account.observedAt,limiter,timing:proof.timing,
     mark:proof.mark,order,openingFee,newUnrealized,balanceAfter,equityAfter,existingMargin,marginAfter,availableAfter,decision,
     limitations:["no_exchange_margin_tiers_or_maintenance_margin_model","no_future_close_fee_reserved"]};

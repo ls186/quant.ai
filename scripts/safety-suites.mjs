@@ -112,6 +112,7 @@ export const safetySuites = {
     'quantFillReconciliation.test.ts',
     'quantFundingIntegrity.test.ts',
     'paperAccountAdmission.test.ts',
+    'paperAccountHistory.test.ts',
     'nativeProtectionRecovery.test.ts',
     'nativeLegScheduler.test.ts',
     'nativeReductionConcurrency.test.ts',
