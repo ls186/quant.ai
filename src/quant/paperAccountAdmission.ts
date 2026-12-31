@@ -8,12 +8,45 @@ import { assertMarkPriceObservation,type MarkPriceObservation } from "../service
 import { quantSimulationSource } from "./simulationExecution";
 
 export type PaperAccountOrder={symbol:string;side:"long"|"short";entry:number;quantity:number;margin:number;feeBps:number};
-export type PaperAccountAdmission={protocol:1;source:string;accountDigest:string;mark:MarkPriceObservation;order:PaperAccountOrder};
+type AdmissionTiming = {refreshedAt:number; markReadyAt:number; txRequestedAt?:number; txAcquiredAt?:number};
+type ClockEvidence = {
+  checkedAt:number; validUntil:number; observedAt?:number; timing?:AdmissionTiming;
+  limiter?:"valuation"|"mark_request"|"mark_exchange"|"funding";
+};
+export type PaperAccountAdmission={protocol:1;source:string;accountDigest:string;mark:MarkPriceObservation;order:PaperAccountOrder;
+  timing?:AdmissionTiming};
+
+function elapsed(end?:number,start?:number) {
+  return end != null && start != null && Number.isSafeInteger(end) && Number.isSafeInteger(start) && end>=start ? end-start : null;
+}
+
+// Only fixed, numeric timing evidence is written to the error event. Never include account/mark payloads.
+export class PaperAccountStaleError extends Error {
+  readonly details;
+  constructor(stage:"valuation"|"revalidation"|"commit", clock:ClockEvidence, now:number) {
+    super(stage==="valuation" ? "paper_account_stale: 账户估值过期或时钟无效" : "paper_account_stale: 账户证据在最终写入前过期");
+    const {observedAt,validUntil,checkedAt,timing}=clock;
+    const expiredByMs=elapsed(now,validUntil);
+    this.details={
+      stage, limiter:clock.limiter ?? "evidence",
+      cause:expiredByMs && elapsed(now,checkedAt)!==null ? "expired" : "clock",
+      observedAt:observedAt ?? null, checkedAt, validUntil, failedAt:now,
+      ageMs:elapsed(now,observedAt), expiredByMs, afterCheckMs:elapsed(now,checkedAt),
+      observationReadyMs:elapsed(timing?.refreshedAt,observedAt),
+      markReadMs:elapsed(timing?.markReadyAt,timing?.refreshedAt),
+      preTransactionMs:elapsed(timing?.txRequestedAt,timing?.markReadyAt),
+      transactionWaitMs:elapsed(timing?.txAcquiredAt,timing?.txRequestedAt),
+      transactionChecksMs:elapsed(checkedAt,timing?.txAcquiredAt),
+    };
+  }
+}
 const environmentDigest=()=>paperAccountHash(["QUANT_PAPER_INITIAL_EQUITY","INITIAL_BALANCE","ACCOUNT_STOP_LOSS_USDT",
   "ACCOUNT_MAX_LOSS_USDT","ACCOUNT_TAKE_PROFIT_USDT","ACCOUNT_DRAWDOWN_FORCE_CLOSE_PERCENT","QUANT_PAPER_FUNDING_MAX_AGE_SECONDS"].map(key=>[key,process.env[key]??null]));
 /** Synchronous final fence after all other awaited checks, immediately before INSERT. */
-export function assertPaperAccountCommitClock(evidence:{source:string;checkedAt:number;validUntil:number;environmentDigest:string},now=Date.now()) {
-  if(!Number.isSafeInteger(now)||now<evidence.checkedAt||now>evidence.validUntil)throw new Error("paper_account_stale: 账户证据在最终写入前过期");
+export function assertPaperAccountCommitClock(evidence:ClockEvidence & {source:string;environmentDigest:string},
+  now=Date.now(),stage:"commit"|"revalidation"="commit") {
+  if(!Number.isSafeInteger(now)||!Number.isSafeInteger(evidence.checkedAt)||!Number.isSafeInteger(evidence.validUntil)||
+    now<evidence.checkedAt||now>evidence.validUntil)throw new PaperAccountStaleError(stage,evidence,now);
   if(evidence.source!==quantSimulationSource()||evidence.environmentDigest!==environmentDigest())
     throw new Error("paper_account_config_changed: 最终写入前账户环境变化");
 }
@@ -23,6 +56,7 @@ export async function capturePaperAccountAdmission(db:Client,source:string,order
   loadMark:(contract:string)=>Promise<MarkPriceObservation>=contract=>scannerMarketDataCache.getMarkPrice(contract)) {
   if(source!==quantSimulationSource())throw new Error("paper_account_source: 行情来源变化");
   const account=await refreshPaperAccount(db,loadMark);
+  const refreshedAt=Date.now();
   if(account.source!==source||account.halt)throw new Error("paper_account_halted: 纸面账户来源变化或已熔断");
   let timer:ReturnType<typeof setTimeout>|undefined;
   try {
@@ -31,7 +65,8 @@ export async function capturePaperAccountAdmission(db:Client,source:string,order
     })]);
     assertMarkPriceObservation(mark,`${order.symbol}_USDT`,source,Date.now());
     if(source!==quantSimulationSource())throw new Error("paper_account_source: 行情来源变化");
-    return {protocol:1 as const,source,accountDigest:account.digest,mark,order:{...order}};
+    return {protocol:1 as const,source,accountDigest:account.digest,mark,order:{...order},
+      timing:{refreshedAt,markReadyAt:Date.now()} as AdmissionTiming};
   }finally{clearTimeout(timer);}
 }
 
@@ -44,7 +79,9 @@ export async function assertPaperAccountAdmission(db:Pick<Client,"execute">,proo
   if(!row)throw new Error("paper_account_missing: 缺少账户估值");
   const account=JSON.parse(String(row.payload)) as PaperAccountRecord;
   if(account.digest!==proof.accountDigest)throw new Error("paper_account_changed: 账户观察已变化");
-  if(!Number.isSafeInteger(now)||now<account.observedAt||now-account.observedAt>5000)throw new Error("paper_account_stale: 账户估值过期或时钟无效");
+  if(!Number.isSafeInteger(now)||!Number.isSafeInteger(account.observedAt)||now<account.observedAt||now-account.observedAt>5000)
+    throw new PaperAccountStaleError("valuation",{observedAt:account.observedAt,checkedAt:now,
+      validUntil:account.observedAt+5000,limiter:"valuation",timing:proof.timing},now);
   const config=await readPaperAccountConfig(db);
   if(config.initialEquity!==account.initialEquity||paperAccountHash(config.policy)!==paperAccountHash(account.policy))
     throw new Error("paper_account_config_changed: 账户配置在观察后变化");
@@ -67,11 +104,19 @@ export async function assertPaperAccountAdmission(db:Pick<Client,"execute">,proo
     throw new Error("paper_account_margin: 拟成交后账户保证金不足");
   const decision=evaluateAccountSafetySnapshot({protocol:1,currentEquity:equityAfter,initialEquity:account.initialEquity,peakEquity:account.peakEquity,policy:config.policy});
   if(decision.selected)throw new Error(`paper_account_prospective_halt: 拟成交后触发 ${decision.selected}`);
-  const validUntil=Math.min(account.observedAt+5000,...[...marks,proof.mark].flatMap(m=>[m.requestedAt+5000,...(m.exchangeTime===null?[]:[m.exchangeTime+5000])]),
-    ...current.positions.filter(p=>p.status==="open").map(p=>p.fundingThrough+current.fundingMaxAgeMs));
+  const quotes=[...marks,proof.mark];
+  const limits={
+    valuation:account.observedAt+5000,
+    mark_request:Math.min(...quotes.map(m=>m.requestedAt+5000)),
+    mark_exchange:Math.min(...quotes.flatMap(m=>m.exchangeTime===null?[]:[m.exchangeTime+5000])),
+    funding:Math.min(...current.positions.filter(p=>p.status==="open").map(p=>p.fundingThrough+current.fundingMaxAgeMs)),
+  };
+  const validUntil=Math.min(...Object.values(limits));
+  const limiter=(Object.keys(limits) as (keyof typeof limits)[]).find(k=>limits[k]===validUntil);
   const result={protocol:1,source:proof.source,checkedAt:now,validUntil,environmentDigest:environment,accountDigest:account.digest,valuationDigest:current.digest,
+    observedAt:account.observedAt,limiter,timing:proof.timing,
     mark:proof.mark,order,openingFee,newUnrealized,balanceAfter,equityAfter,existingMargin,marginAfter,availableAfter,decision,
     limitations:["no_exchange_margin_tiers_or_maintenance_margin_model","no_future_close_fee_reserved"]};
-  assertPaperAccountCommitClock(result);
+  assertPaperAccountCommitClock(result,Date.now(),"revalidation");
   return result;
 }

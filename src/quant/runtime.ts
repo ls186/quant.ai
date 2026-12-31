@@ -64,7 +64,7 @@ import { pendingNativeProtections } from "../services/nativeProtectionJournal";
 import { createQuantExitPolicy } from "./exitPolicy";
 import { quantFundingStatus, syncQuantFunding } from "./fundingLedger";
 import { readPaperAccountHalt } from "./paperAccountStore";
-import { capturePaperAccountAdmission,assertPaperAccountAdmission,assertPaperAccountCommitClock } from "./paperAccountAdmission";
+import { capturePaperAccountAdmission,assertPaperAccountAdmission,assertPaperAccountCommitClock,PaperAccountStaleError } from "./paperAccountAdmission";
 import { loadQuantStrategyHealth, quantStrategyHealthRiskScale } from "./strategyHealth";
 import { allocateQuantRisk, allocateQuantLiveRisk, loadQuantPaperExposure, quantPaperDailyLoss, rankQuantCandidates, resolveQuantDirectionConflict, DIRECTION_CONFLICT_DOMINANCE } from "./portfolio";
 import { loadEntrySizingConfig, updateEntrySizing, sizingFillRisk, writeEntrySizingAudit } from "../services/entryRiskSizing";
@@ -461,8 +461,10 @@ async function execute(s: QuantSignal, c: QuantConfig, id: string, entryAllowed:
 				{ signal: s, config: c, result: { success: false, reasonCode: blocked } });
 			return;
 		}
+		accountAdmission.timing.txRequestedAt=Date.now();
 		const paperTx=await db.transaction("write");
     try {
+      accountAdmission.timing.txAcquiredAt=Date.now();
       await assertQuantSignalConfig(signalConfig,paperTx);
       if (shadow) await assertQuantShadowControl(paperTx, shadow.control);
       if(await readPaperAccountHalt(paperTx,marketSource))throw new Error("paper_account_halted: 纸面账户已熔断，禁止新仓");
@@ -1088,7 +1090,9 @@ async function executeQuantCandidates(candidates: QuantSignal[], c: QuantConfig,
       }
 			catch(error){const cancelled=!entryAllowed(),blocked=error instanceof QuantEntryBlockedError;
         await event(id,s.symbol,s.strategy,s.barClose,c.execution,cancelled||blocked?"blocked":"error",String(error),
-          {signal:s,signalConfig,portfolio:{ranking},...(blocked?{result:{success:false,reasonCode:error.reasonCode,evidence:error.evidence}}:{})});
+          {signal:s,signalConfig,portfolio:{ranking},
+            ...(error instanceof PaperAccountStaleError?{paperAccountStale:error.details}:{}),
+            ...(blocked?{result:{success:false,reasonCode:error.reasonCode,evidence:error.evidence}}:{})});
         if(!shadow&&!cancelled&&!blocked)health.lastError=String(error);
         if (validation && !blocked) break;
       }
