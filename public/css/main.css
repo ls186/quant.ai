@@ -6431,6 +6431,24 @@ html:lang(en) :is(.cfg-item, .panel-header, .quant-heading) > .cyber-btn {
     border: 1px solid rgba(255, 42, 42, 0.34);
     background: rgba(255, 42, 42, 0.08);
 }
+.arb-auto-badges {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 4px;
+}
+.arb-principal-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 10px;
+    margin-bottom: 6px;
+    border-radius: 6px;
+    border: 1px solid rgba(0, 243, 255, 0.22);
+    background: rgba(6, 16, 30, 0.55);
+}
 @media (max-width: 768px) {
     .arb-toolbar-row .cyber-btn,
     .arb-action-bar .cyber-btn,

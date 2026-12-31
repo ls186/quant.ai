@@ -243,7 +243,7 @@
     // Intercept global window.fetch lightly to:
     // 1. Track backend /api/ sync health & 401 session sync
     // 2. Enforce system-wide write-operation duplicate guard & waiting overlay for all POST/PUT/PATCH/DELETE mutations
-    const WRITE_OVERLAY_SKIP_RE = /(\/preview|\/arb-paper\/(preview|simulate)(?:$|\?)|\/arb\/(positions\/preview|recovery\/verify|auth\/step-up|positions\/[^/]+\/reconcile)(?:$|\?)|\/selections\/resolve|\/watchlist\/evaluate|\/board-research\/(observations|runs(\/[^/]+\/cancel)?)(?:$|\?)|\/config\/copilot|\/validate|\/precheck|\/analyze|\/diagnose|\/diagnostic|\/backtest(\/|$)|\/quant-lab\/(run|parse-prompt|diagnose|verify)|\/scanner-lab\/run|\/parse-prompt|\/recommend|\/replay|\/simulate|\/login|\/logout|\/auth\/|\/health|\/heartbeat|\/verify-token)/i;
+    const WRITE_OVERLAY_SKIP_RE = /(\/preview|\/arb-paper\/(preview|simulate)(?:$|\?)|\/arb\/(positions\/preview|recovery\/verify|auth\/step-up|positions\/[^/]+\/reconcile|auto\/evaluate)(?:$|\?)|\/selections\/resolve|\/watchlist\/evaluate|\/board-research\/(observations|runs(\/[^/]+\/cancel)?)(?:$|\?)|\/config\/copilot|\/validate|\/precheck|\/analyze|\/diagnose|\/diagnostic|\/backtest(\/|$)|\/quant-lab\/(run|parse-prompt|diagnose|verify)|\/scanner-lab\/run|\/parse-prompt|\/recommend|\/replay|\/simulate|\/login|\/logout|\/auth\/|\/health|\/heartbeat|\/verify-token)/i;
     const inFlightAutoWrites = new Set();
     let explicitGuardDepth = 0;
 
@@ -276,6 +276,7 @@
     function inferWriteActionLabel(pathname, method) {
         const p = String(pathname || '').toLowerCase();
         if (p.includes('/api/arb/')) {
+            if (p.includes('/auto/')) return '正在执行自动策略治理操作...';
             if (p.includes('/halt') || p.includes('/recovery')) return '正在更新隔离套利熔断状态...';
             if (p.includes('/bindings')) return '正在核验并保存隔离账户绑定...';
             if (p.includes('/reduce') || p.includes('/close')) return '正在提交隔离套利减险/平仓指令...';

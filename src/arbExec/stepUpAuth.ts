@@ -24,6 +24,9 @@ const ACTIONS_REQUIRING_EXPLICIT_SCOPE = new Set<ArbHighRiskAction>([
 	"close",
 	"binding_save",
 	"conflict_resolve",
+	"auto_config",
+	"auto_principal_issue",
+	"auto_principal_revoke",
 ]);
 
 export interface StepUpTokenClaims {

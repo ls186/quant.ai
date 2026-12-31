@@ -13,6 +13,7 @@
 
 import { randomUUID } from "node:crypto";
 import { type Context, Hono } from "hono";
+import { buildDefaultFrozenStrategyRule } from "../arbExec/autoStrategy";
 import { signIpcRequest } from "../arbExec/stepUpAuth";
 import { ARB_CONFIRM_PHRASES, defaultRiskLimitsForMode } from "../arbExec/types";
 import { DEFAULT_ARB_EGRESS_LIMITS } from "../arbExec/venueAdapters";
@@ -58,6 +59,9 @@ const ALLOWED_GET_PATTERNS = [
 	/^\/events$/,
 	/^\/funding-ledger$/,
 	/^\/conflicts$/,
+	/^\/auto\/status$/,
+	/^\/auto\/decisions$/,
+	/^\/auto\/shadow-runs$/,
 ];
 
 const ALLOWED_POST_PATTERNS = [
@@ -69,6 +73,9 @@ const ALLOWED_POST_PATTERNS = [
 	/^\/halt$/,
 	/^\/recovery\/(verify|confirm)$/,
 	/^\/conflicts\/[a-zA-Z0-9_-]{4,64}\/resolve$/,
+	/^\/auto\/(evaluate|shadow-simulate|kill|config)$/,
+	/^\/auto\/principal\/(issue|revoke)$/,
+	/^\/auto\/recovery\/authorize$/,
 ];
 
 function isLoopbackUrl(raw: string): boolean {
@@ -122,6 +129,31 @@ function buildOfflineSafeStatus() {
 		reconcilingUnknownCount: 0,
 		openConflictsCount: 0,
 		confirmPhrases: ARB_CONFIRM_PHRASES,
+	};
+}
+
+function buildOfflineAutoStatus() {
+	return {
+		environment: "off" as const,
+		autoEnabled: false,
+		strategyMode: "off" as const,
+		frozenReason: "isolated_exec_service_offline_mode_off",
+		rule: buildDefaultFrozenStrategyRule("off"),
+		recoveryAuth: {
+			monitorAuthorized: false,
+			manualDeriskAuthorized: false,
+			autoNewRiskAuthorized: false,
+			lastMonitorAuthorizedAt: null,
+			lastManualDeriskAuthorizedAt: null,
+			lastAutoNewRiskAuthorizedAt: null,
+		},
+		effectiveLimits: {
+			maxNotionalPerLegUsdt: 0,
+			maxActivePositions: 0,
+			maxDailyLossUsdt: 0,
+		},
+		activePrincipals: [],
+		updatedAt: new Date(0).toISOString(),
 	};
 }
 
@@ -188,13 +220,15 @@ export function createArbProxyRoutes(
 			: (process.env.CONFIG_READ_ONLY === "true" || process.env.QUANT_CONFIG_READ_ONLY === "true");
 		if (isReadOnly && method === "POST") {
 			const emergencyPostAllowed = /^\/halt$/.test(subPath)
+				|| /^\/auto\/kill$/.test(subPath)
+				|| /^\/auto\/evaluate$/.test(subPath)
 				|| /^\/positions\/[a-zA-Z0-9_-]{4,64}\/(reduce|close|reconcile)$/.test(subPath)
 				|| /^\/recovery\/verify$/.test(subPath);
 			let stepUpEmergencyAllowed = false;
 			if (subPath === "/auth/step-up") {
 				try {
 					const parsed = JSON.parse(rawBody || "{}");
-					stepUpEmergencyAllowed = ["halt", "reduce", "close"].includes(String(parsed?.action || ""));
+					stepUpEmergencyAllowed = ["halt", "reduce", "close", "auto_kill"].includes(String(parsed?.action || ""));
 				} catch {
 					stepUpEmergencyAllowed = false;
 				}
@@ -203,7 +237,7 @@ export function createArbProxyRoutes(
 				return c.json({
 					success: false,
 					code: "config_read_only",
-					message: "当前为配置只读态，仅允许应急熔断、减险、平仓与只读核验（禁止修改绑定、开仓、冲突决议或解除熔断）",
+					message: "当前为配置只读态，仅允许应急熔断、冻结自动策略、减险、平仓与只读核验（禁止修改绑定、规则、主体、开仓、冲突决议或解除熔断）",
 				}, 403);
 			}
 		}
@@ -215,7 +249,9 @@ export function createArbProxyRoutes(
 					return c.json({ success: false, code: "operation_not_found", message: "操作任务不存在（隔离执行服务未启动）" }, 404);
 				}
 				c.header("Cache-Control", "no-store");
-				const data = subPath === "/status" ? buildOfflineSafeStatus() : [];
+				const data = subPath === "/status"
+					? buildOfflineSafeStatus()
+					: (subPath === "/auto/status" ? buildOfflineAutoStatus() : []);
 				return c.json({
 					success: true,
 					requestId: `req_${randomUUID().slice(0, 12)}`,

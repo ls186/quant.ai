@@ -576,6 +576,61 @@ export async function initializeArbSchema(db: Pick<Client, "execute">): Promise<
 			action TEXT NOT NULL,
 			consumed_at INTEGER NOT NULL
 		)`,
+		// M3.2 Autonomous Strategy Governance Tables (strictly isolated in arb.db, default auto_enabled = 0!)
+		`CREATE TABLE IF NOT EXISTS arb_auto_strategy_state (
+			environment TEXT PRIMARY KEY,
+			auto_enabled INTEGER NOT NULL DEFAULT 0,
+			strategy_mode TEXT NOT NULL DEFAULT 'shadow',
+			frozen_reason TEXT,
+			rule_json TEXT NOT NULL,
+			monitor_authorized INTEGER NOT NULL DEFAULT 0,
+			manual_derisk_authorized INTEGER NOT NULL DEFAULT 0,
+			auto_new_risk_authorized INTEGER NOT NULL DEFAULT 0,
+			last_monitor_authorized_at TEXT,
+			last_manual_derisk_authorized_at TEXT,
+			last_auto_new_risk_authorized_at TEXT,
+			updated_at TEXT NOT NULL
+		)`,
+		`CREATE TABLE IF NOT EXISTS arb_auto_principals (
+			principal_id TEXT PRIMARY KEY,
+			environment TEXT NOT NULL,
+			rule_version TEXT NOT NULL,
+			allowed_actions_json TEXT NOT NULL,
+			allowed_symbols_json TEXT NOT NULL,
+			allowed_exchanges_json TEXT NOT NULL,
+			token_hash TEXT NOT NULL,
+			issued_by TEXT NOT NULL,
+			issued_at INTEGER NOT NULL,
+			expires_at INTEGER NOT NULL,
+			revoked_at INTEGER,
+			revoked_by TEXT
+		)`,
+		`CREATE TABLE IF NOT EXISTS arb_auto_decisions (
+			decision_id TEXT PRIMARY KEY,
+			environment TEXT NOT NULL,
+			decision_kind TEXT NOT NULL,
+			economic_symbol TEXT NOT NULL,
+			long_exchange TEXT,
+			short_exchange TEXT,
+			position_id TEXT,
+			rule_version TEXT NOT NULL,
+			strategy_mode TEXT NOT NULL,
+			decision_outcome TEXT NOT NULL,
+			exit_tier TEXT,
+			reason_codes_json TEXT NOT NULL,
+			detail_json TEXT NOT NULL,
+			created_at TEXT NOT NULL
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_arb_auto_dec_env ON arb_auto_decisions (environment, created_at DESC)`,
+		`CREATE TABLE IF NOT EXISTS arb_auto_shadow_runs (
+			run_id TEXT PRIMARY KEY,
+			environment TEXT NOT NULL,
+			rule_version TEXT NOT NULL,
+			holdout_split_ms INTEGER NOT NULL,
+			promotion_eligible INTEGER NOT NULL DEFAULT 0,
+			summary_json TEXT NOT NULL,
+			created_at TEXT NOT NULL
+		)`,
 	];
 
 	for (const stmt of ddl) {
@@ -590,6 +645,8 @@ export async function initializeArbSchema(db: Pick<Client, "execute">): Promise<
 		"arb_halt_events",
 		"arb_operator_actions",
 		"arb_risk_events",
+		"arb_auto_decisions",
+		"arb_auto_shadow_runs",
 	];
 	for (const tbl of immutableTables) {
 		await db.execute(`
@@ -615,6 +672,8 @@ export async function initializeArbSchema(db: Pick<Client, "execute">): Promise<
 		"arb_leg_intents",
 		"arb_conflict_queue",
 		"arb_consumed_step_up_tokens",
+		"arb_auto_strategy_state",
+		"arb_auto_principals",
 	];
 	for (const tbl of noDeleteTables) {
 		await db.execute(`

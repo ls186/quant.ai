@@ -58,7 +58,14 @@ export type ArbHighRiskAction =
 	| "halt"
 	| "recovery_confirm"
 	| "binding_save"
-	| "conflict_resolve";
+	| "conflict_resolve"
+	| "auto_kill"
+	| "auto_config"
+	| "auto_principal_issue"
+	| "auto_principal_revoke"
+	| "auto_recovery_monitor"
+	| "auto_recovery_manual_derisk"
+	| "auto_recovery_new_risk";
 
 /** Distinct verbatim Chinese confirmation phrases per high-risk action (UI guardrail; never replaces backend step-up auth). */
 export const ARB_CONFIRM_PHRASES: Record<ArbHighRiskAction, string> = {
@@ -69,6 +76,13 @@ export const ARB_CONFIRM_PHRASES: Record<ArbHighRiskAction, string> = {
 	recovery_confirm: "确认完成核账并解除熔断",
 	binding_save: "确认保存隔离账户绑定",
 	conflict_resolve: "确认人工复核账单冲突",
+	auto_kill: "确认紧急冻结自动套利策略",
+	auto_config: "确认更新自动套利策略规则",
+	auto_principal_issue: "确认签发自动套利独立主体",
+	auto_principal_revoke: "确认吊销自动套利独立主体",
+	auto_recovery_monitor: "确认仅恢复自动套利只读监控",
+	auto_recovery_manual_derisk: "确认开启人工减险通道授权",
+	auto_recovery_new_risk: "确认重新开放自动套利新增风险",
 };
 
 export type ArbNetworkKind = "testnet" | "mainnet";
@@ -301,4 +315,123 @@ export interface ArbPrivateStreamEvent {
 	feeUsdt?: number;
 	positionBaseQtyAfter?: string;
 	orderStatus?: ArbLegOrderStatus;
+}
+
+// =========================================================================
+// M3.2 AUTONOMOUS ARBITRAGE STRATEGY GOVERNANCE CONTRACTS (v2 Section 9)
+// =========================================================================
+
+export type ArbAutoStrategyMode = "off" | "shadow" | "active";
+
+export type ArbAutoRecoveryLevel =
+	| "resume_monitor"
+	| "allow_manual_derisk"
+	| "allow_auto_new_risk";
+
+export type ArbAutoPrincipalAction = "open" | "reduce" | "close";
+
+export interface FrozenArbStrategyRule {
+	ruleVersion: string;
+	/** SHA-256 hex digest over canonical rule parameters (tamper detection). */
+	frozenHash: string;
+	reviewedBy: string;
+	reviewedAt: string;
+	holdoutWindowLabel: string;
+	parameterTrialsCount: number;
+	allowedExchanges: ArbVenue[];
+	allowedSymbols: string[];
+	maxDataAgeMs: number;
+	minContinuityMinutes: number;
+	maxDataGapMs: number;
+	minLegDepthUsdt: number;
+	maxSpreadBps: number;
+	maxRoundTripFeeBps: number;
+	minExpectedNetEdgeBps: number;
+	/** Worst-case single-leg upfront funding outflow budget before cross-venue offset arrives (USDT). */
+	maxUpfrontFundingOutflowUsdt: number;
+	/** Maximum per-venue margin utilization allowed after reservation (%). */
+	maxPerVenueMarginUsagePct: number;
+	/** Maximum combined notional per asset / correlated asset group (USDT). */
+	maxAssetGroupNotionalUsdt: number;
+	/** Strategy-level caps (always combined via min(strategyCap, runtimeHardCap)). */
+	maxNotionalPerLegUsdt: number;
+	maxActivePositions: number;
+	maxDailyLossUsdt: number;
+	/** Minimum remaining egress budget headroom (%) reserved for recovery & host protection. */
+	minEgressHeadroomPct: number;
+	/** Maximum acceptable loss under 6-scenario stress matrix (USDT). */
+	maxStressLossUsdt: number;
+	/** Tier 3 routine exit thresholds (NEVER masks unrealized price loss with earned funding!). */
+	maxUnrealizedPriceLossUsdt: number;
+	maxBasisDivergenceBps: number;
+	minHoldNetEdgeBps: number;
+	targetExitNetPnlUsdt: number;
+	/** Optional tighten-only AI veto hook (default strictly false!). */
+	aiVetoEnabled: boolean;
+	aiVetoTtlMs: number;
+	aiMissingPolicy: "reject_new_risk" | "fallback_deterministic";
+}
+
+export interface ArbAutoPrincipalRecord {
+	principalId: string;
+	environment: ArbExecMode;
+	ruleVersion: string;
+	allowedActions: ArbAutoPrincipalAction[];
+	allowedSymbols: string[];
+	allowedExchanges: ArbVenue[];
+	issuedBy: string;
+	issuedAt: number;
+	expiresAt: number;
+	revokedAt: number | null;
+	revokedBy: string | null;
+}
+
+export interface ArbAutoRecoveryAuthState {
+	monitorAuthorized: boolean;
+	manualDeriskAuthorized: boolean;
+	autoNewRiskAuthorized: boolean;
+	lastMonitorAuthorizedAt: string | null;
+	lastManualDeriskAuthorizedAt: string | null;
+	lastAutoNewRiskAuthorizedAt: string | null;
+}
+
+export interface ArbAutoStrategyState {
+	environment: ArbExecMode;
+	autoEnabled: boolean;
+	strategyMode: ArbAutoStrategyMode;
+	frozenReason: string | null;
+	rule: FrozenArbStrategyRule;
+	recoveryAuth: ArbAutoRecoveryAuthState;
+	effectiveLimits: {
+		maxNotionalPerLegUsdt: number;
+		maxActivePositions: number;
+		maxDailyLossUsdt: number;
+	};
+	activePrincipals: ArbAutoPrincipalRecord[];
+	updatedAt: string;
+}
+
+export type ArbExitTier =
+	| "tier1_untrusted_state"
+	| "tier2_emergency_derisk"
+	| "tier3_routine_exit"
+	| "tier4_wait_or_rotate";
+
+export interface ArbExitArbitrationDecision {
+	tier: ArbExitTier;
+	priorityRank: 1 | 2 | 3 | 4;
+	action:
+		| "freeze_and_reconcile"
+		| "emergency_reduce_excess"
+		| "emergency_close_all"
+		| "escalate_manual_takeover"
+		| "routine_close_exit"
+		| "hold_wait_release_before_rotate"
+		| "eligible_for_independent_recheck"
+		| "hold_wait_settlement";
+	blockNewRisk: boolean;
+	aiVetoAllowed: boolean;
+	fundingMaskingPrevented: boolean;
+	reasonCodes: string[];
+	summary: string;
 }

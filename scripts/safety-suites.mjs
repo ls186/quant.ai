@@ -92,6 +92,7 @@ export const safetySuites = {
     'marketBoards.test.ts',
     'arbPaperAndReplay.test.ts',
     'arbExecIsolation.test.ts',
+    'arbAutoStrategy.test.ts',
   ],
   resources: [
     'resourceMonitor.test.ts',

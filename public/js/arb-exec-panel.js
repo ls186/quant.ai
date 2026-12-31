@@ -61,6 +61,58 @@
         recovery_confirm: '确认完成核账并解除熔断',
         binding_save: '确认保存隔离账户绑定',
         conflict_resolve: '确认人工复核账单冲突',
+        auto_kill: '确认紧急冻结自动套利策略',
+        auto_config: '确认更新自动套利策略规则',
+        auto_principal_issue: '确认签发自动套利独立主体',
+        auto_principal_revoke: '确认吊销自动套利独立主体',
+        auto_recovery_monitor: '确认仅恢复自动套利只读监控',
+        auto_recovery_manual_derisk: '确认开启人工减险通道授权',
+        auto_recovery_new_risk: '确认重新开放自动套利新增风险',
+    };
+
+    const AUTO_MODE_META = {
+        off: { text: '已关闭 (OFF)', tone: 'warn' },
+        shadow: { text: '影子模拟 (Shadow)', tone: 'ok' },
+        active: { text: '自动执行 (Active)', tone: 'error' },
+    };
+
+    const EXIT_TIER_META = {
+        tier1_untrusted_state: { text: '一级不可信冻结', tone: 'error' },
+        tier2_emergency_derisk: { text: '二级紧急减险', tone: 'error' },
+        tier3_routine_exit: { text: '三级常规离场', tone: 'warn' },
+        tier4_wait_or_rotate: { text: '四级等待或换仓', tone: 'ok' },
+    };
+
+    const DECISION_KIND_MAP = {
+        entry_evaluation: '入口准入评估',
+        exit_arbitration: '离场仲裁',
+        governance_kill: '策略冻结',
+        governance_recovery_auth: '恢复授权',
+        governance_config: '配置更新',
+        governance_principal_issue: '主体签发',
+        governance_principal_revoke: '主体吊销',
+    };
+
+    const DECISION_OUTCOME_MAP = {
+        shadow_admitted: '影子模拟通过（未发单）',
+        dispatched_open: '已下发自动开仓',
+        dispatch_failed: '操作失败',
+        rejected: '已拒绝准入',
+        frozen: '已冻结自动增险',
+        config_updated: '已更新策略配置',
+        principal_issued: '已签发自动主体',
+        principal_revoked: '已吊销自动主体',
+        freeze_and_reconcile: '冻结并核验',
+        emergency_reduce_excess: '紧急超额减险',
+        emergency_close_all: '紧急全额平仓',
+        escalate_manual_takeover: '升级人工接管',
+        routine_close_exit: '常规平仓离场',
+        hold_wait_release_before_rotate: '等待旧仓释放后换仓',
+        eligible_for_independent_recheck: '可独立复核新候选',
+        hold_wait_settlement: '继续持有待结算',
+        resume_monitor: '一级：恢复只读监控',
+        allow_manual_derisk: '二级：授权人工减险',
+        allow_auto_new_risk: '三级：开放自动增险',
     };
 
     const state = {
@@ -70,6 +122,8 @@
         bindings: [],
         positions: [],
         conflicts: [],
+        autoStatus: null,
+        autoDecisions: [],
         lastRecoveryVerify: null,
         error: '',
     };
@@ -147,6 +201,66 @@
             stream_not_registered: '隔离账户私有事件流未注册',
             stream_not_connected: '私有流未连接',
             operator_manual_halt: '操作员手动触发紧急熔断',
+            default_disabled_on_boot: '默认启动关闭（仅影子观察）',
+            operator_auto_kill: '操作员手动冻结自动策略',
+            frozen_rule_hash_mismatch: '策略规则冻结指纹校验失败',
+            effective_hard_limits_zero: '策略或硬风控有效上限为零',
+            same_venue_not_allowed: '多空交易所不可相同',
+            venue_not_in_allowlist: '交易所不在策略白名单中',
+            contract_delisting_risk_blocked: '合约存在退市下架风险（拦截）',
+            contract_not_trading: '合约当前非正常交易状态',
+            market_data_stale_or_clock_skew: '行情数据过期或时钟异常',
+            data_continuity_below_minimum: '行情连续时长低于策略门槛',
+            data_gap_exceeds_limit: '行情数据缺口超过上限',
+            private_streams_unhealthy: '隔离账户私有流状态不健康',
+            requested_notional_non_positive: '目标名义金额必须为正数',
+            long_depth_insufficient: '做多交易所深度不足',
+            short_depth_insufficient: '做空交易所深度不足',
+            long_spread_too_wide: '做多交易所点差过宽',
+            short_spread_too_wide: '做空交易所点差过宽',
+            round_trip_fee_exceeds_cap: '双边往返手续费超上限',
+            missing_discrete_settlement_schedule: '缺少离散资金费结算日历',
+            long_venue_separate_margin_insufficient: '做多交易所独立可用保证金不足',
+            short_venue_separate_margin_insufficient: '做空交易所独立可用保证金不足',
+            long_venue_margin_usage_cap_exceeded: '做多交易所保证金占用超上限',
+            short_venue_margin_usage_cap_exceeded: '做空交易所保证金占用超上限',
+            effective_max_active_positions_reached: '活跃套利组合数已达有效上限',
+            asset_group_concentration_cap_exceeded: '同资产组集中度敞口超上限',
+            effective_daily_loss_cap_reached: '当日累计亏损已达有效止损上限',
+            egress_headroom_below_protection_floor: '出口限频余量低于保护底线',
+            ai_veto_rejected: 'AI 否决建议拒绝新增风险',
+            ai_attempted_loosening_blocked: '拦截 AI 越权放宽或放大仓位尝试',
+            account_identity_untrusted: '账户身份证据不可信',
+            position_reconciling_unknown: '组合存在未知委托结果待核验',
+            private_stream_gap_or_stale: '私有流存在缺口或过期',
+            risk_metrics_stale_or_unknown: '风控风险指标过期或不可信',
+            adl_or_leg_imbalance: '发生异常减仓或双腿失衡',
+            liquidation_or_margin_risk_critical: '触及强平或高危保证金风险',
+            daily_loss_cap_exceeded: '触发单日亏损上限',
+            exposure_cap_exceeded: '触发组合敞口上限',
+            contract_delisting_emergency: '触发合约退市紧急离场',
+            auto_derisk_infeasible_escalate: '无法安全自动减险，升级人工接管',
+            unrealized_price_loss_breached_funding_mask_forbidden: '未平价差亏损破线（严禁已赚资金费掩盖）',
+            basis_divergence_exceeds_threshold: '双腿基差发散超过阈值',
+            net_funding_edge_decayed_or_inverted: '预期净资金费边际衰减或倒挂',
+            exit_net_pnl_target_reached: '已达到常规离场净收益目标',
+            cannot_stack_unverified_rotation_quota: '旧仓未核清释放，严禁滚动叠加换仓额度',
+            old_position_reconciled_slot_released: '旧仓已核清且额度已释放',
+            healthy_hold_wait_next_settlement: '各层风控正常，继续持有待结算',
+            no_active_auto_principal: '无有效独立自动主体（自动降回影子模式）',
+            auto_principal_issued: '已签发自动主体',
+            auto_principal_revoked: '已吊销自动主体',
+            strategy_config_updated: '已更新策略配置',
+            rule_version_updated_level_c_reset: '已更新策略配置',
+            resume_monitor: '一级：恢复只读监控',
+            allow_manual_derisk: '二级：授权人工减险',
+            allow_auto_new_risk: '三级：开放自动增险',
+            admitted: '策略准入评估通过',
+            sizing_candidate_mismatch: '下单对齐参数与候选标的不匹配',
+            missing_automated_principal: '缺少自动执行独立主体凭据',
+            missing_sizing_input_for_dispatch: '缺少自动下单对齐参数',
+            auto_new_risk_not_authorized: '尚未完成第三级恢复授权（自动新增风险未开放）',
+            dispatch_failed: '自动开仓下发失败',
         };
         if (map[s]) return t(map[s]);
         if (s.startsWith('non_official_testnet_endpoint:')) return t('非官方测试网交易端点');
@@ -160,6 +274,14 @@
         if (s.startsWith('open_ledger_conflicts:')) return t('存在未复核账单冲突');
         if (s.startsWith('bindings_not_admitted:')) return t('存在未通过准入核验的账户绑定');
         if (s.startsWith('private_streams_not_reconciled:')) return t('存在未完成 REST 互证的私有事件流');
+        if (s.startsWith('symbol_not_in_allowlist:')) return t('标的不在策略白名单中');
+        if (s.startsWith('expected_net_edge_below_min:')) return t('预期净边际低于策略门槛');
+        if (s.startsWith('upfront_funding_outflow_exceeds_budget:')) return t('单所最坏垫资流出超出预算');
+        if (s.startsWith('stress_loss_exceeds_cap:')) return t('六情景压力测试亏损超上限');
+        if (s.startsWith('ai_veto_missing_rejected:')) return t('AI 复核缺失或超时（按保守规则拒绝）');
+        if (s.startsWith('tier1_untrusted_state:')) return t('一级不可信冻结');
+        if (s.startsWith('tier2_emergency_derisk:')) return t('二级紧急减险');
+        if (s.startsWith('strategy_mode_')) return t('默认启动关闭（仅影子观察）');
         return t(s);
     }
 
@@ -337,6 +459,95 @@
         if (confirmRecBtn) {
             confirmRecBtn.disabled = readOnly || !state.lastRecoveryVerify?.eligible;
         }
+
+        // === M3.2 Autonomous Arbitrage Strategy Governance Rendering ===
+        const autoSummary = $('arb-auto-status-summary');
+        const autoPrincipalsBox = $('arb-auto-principals-box');
+        const autoDecBody = $('arb-auto-decisions-body');
+        const as = state.autoStatus;
+
+        if (autoSummary) {
+            if (!as) {
+                autoSummary.innerHTML = `<div class="text-dim" style="font-size:12px;">${esc(t('正在读取隔离执行服务状态…'))}</div>`;
+            } else {
+                const am = AUTO_MODE_META[as.strategyMode] || AUTO_MODE_META.off;
+                const ra = as.recoveryAuth || {};
+                const eff = as.effectiveLimits || {};
+                autoSummary.innerHTML = `
+                    <div class="arb-status-grid">
+                        <div class="metric-tile">
+                            <span class="stat-label">${esc(t('自动策略模式'))}</span>
+                            <div style="margin-top:4px;"><span class="qs-badge" data-tone="${am.tone}">${esc(t(am.text))}</span></div>
+                            <span class="text-dim" style="font-size:11px; margin-top:4px;">${esc(t('规则版本'))}: <span class="mono" translate="no">${esc(as.rule?.ruleVersion || '--')}</span></span>
+                            <span class="text-dim" style="font-size:11px; margin-top:2px;">${as.frozenReason ? esc(translateReason(as.frozenReason)) : esc(t('无活跃熔断事件'))}</span>
+                        </div>
+                        <div class="metric-tile">
+                            <span class="stat-label">${esc(t('三级独立恢复授权'))}</span>
+                            <div class="arb-auto-badges">
+                                <span class="qs-badge" data-tone="${ra.monitorAuthorized ? 'ok' : 'error'}">${esc(t(ra.monitorAuthorized ? '监控已授权' : '监控未授权'))}</span>
+                                <span class="qs-badge" data-tone="${ra.manualDeriskAuthorized ? 'ok' : 'warn'}">${esc(t(ra.manualDeriskAuthorized ? '人工减险已授权' : '人工减险未授权'))}</span>
+                                <span class="qs-badge" data-tone="${ra.autoNewRiskAuthorized ? 'error' : 'warn'}">${esc(t(ra.autoNewRiskAuthorized ? '自动增险已授权' : '自动增险冻结'))}</span>
+                            </div>
+                        </div>
+                        <div class="metric-tile">
+                            <span class="stat-label">${esc(t('策略生效上限（取策略与硬限额更严值）'))}</span>
+                            <div class="mono" style="font-size:12.5px; margin-top:4px;">
+                                ${esc(t('单腿上限'))} ${esc(eff.maxNotionalPerLegUsdt ?? 0)} USDT · ${esc(t('并发组上限'))} ${esc(eff.maxActivePositions ?? 0)}
+                            </div>
+                            <span class="text-dim" style="font-size:11px; margin-top:4px;">${esc(t('单日止损上限'))}: <span class="mono" translate="no">${esc(eff.maxDailyLossUsdt ?? 0)} USDT</span></span>
+                        </div>
+                    </div>
+                `;
+            }
+        }
+
+        for (const btnId of ['arb-auto-rec-monitor-btn', 'arb-auto-rec-derisk-btn', 'arb-auto-rec-newrisk-btn']) {
+            const b = $(btnId);
+            if (b) b.disabled = readOnly;
+        }
+
+        if (autoPrincipalsBox) {
+            const list = as?.activePrincipals || [];
+            if (!list.length) {
+                autoPrincipalsBox.innerHTML = `<div class="text-dim" style="font-size:12px;">${esc(t('独立自动主体身份'))}: ${esc(t('无有效自动主体（安全默认）'))}</div>`;
+            } else {
+                autoPrincipalsBox.innerHTML = list.map((p) => {
+                    const expStr = p.expiresAt
+                        ? (window.QuantUI?.formatTime ? window.QuantUI.formatTime(p.expiresAt) : new Date(p.expiresAt).toISOString())
+                        : '--';
+                    return `<div class="arb-principal-row">
+                        <div class="mono" style="font-size:11.5px;" translate="no"><strong>${esc(p.principalId)}</strong> · ${esc((p.allowedActions || []).join('/'))} · ${esc((p.allowedSymbols || []).join(','))} · exp ${esc(expStr)}</div>
+                        <button type="button" class="cyber-btn btn-danger config-save-action arb-table-btn" data-arb-revoke-principal="${esc(p.principalId)}"${readOnly ? ' disabled' : ''}>${esc(t('吊销主体'))}</button>
+                    </div>`;
+                }).join('');
+            }
+        }
+
+        if (autoDecBody) {
+            if (!state.autoDecisions.length) {
+                autoDecBody.innerHTML = `<tr><td colspan="5" class="text-dim" style="text-align:center;">${esc(t('暂无自动策略决策或离场仲裁记录'))}</td></tr>`;
+            } else {
+                autoDecBody.innerHTML = state.autoDecisions.map((d) => {
+                    const ts = d.createdAt
+                        ? (window.QuantUI?.formatTime ? window.QuantUI.formatTime(d.createdAt) : new Date(d.createdAt).toISOString())
+                        : '--';
+                    const kindLabel = t(DECISION_KIND_MAP[d.decisionKind] || d.decisionKind);
+                    const tierBadge = d.exitTier && EXIT_TIER_META[d.exitTier]
+                        ? ` <span class="qs-badge" data-tone="${EXIT_TIER_META[d.exitTier].tone}">${esc(t(EXIT_TIER_META[d.exitTier].text))}</span>`
+                        : '';
+                    const venues = [d.longExchange, d.shortExchange].filter(Boolean).map((x) => x.toUpperCase()).join(' / ');
+                    const outLabel = t(DECISION_OUTCOME_MAP[d.decisionOutcome] || d.decisionOutcome);
+                    const reasons = (d.reasonCodes || []).slice(0, 3).map((r) => translateReason(r)).join(' · ');
+                    return `<tr>
+                        <td class="mono" translate="no">${esc(ts)}</td>
+                        <td>${esc(kindLabel)}${tierBadge}</td>
+                        <td class="mono" translate="no">${esc(d.economicSymbol || '*')}${venues ? ` (${esc(venues)})` : ''}</td>
+                        <td>${esc(outLabel)}</td>
+                        <td class="text-dim" style="font-size:11.5px;">${esc(reasons || '--')}</td>
+                    </tr>`;
+                }).join('');
+            }
+        }
     }
 
     async function refresh() {
@@ -345,21 +556,27 @@
         state.error = '';
         renderPanel();
         try {
-            const [sRes, bRes, pRes, cRes] = await Promise.all([
+            const [sRes, bRes, pRes, cRes, asRes, adRes] = await Promise.all([
                 fetch('/api/arb/status', { credentials: 'same-origin', headers: getAuthHeaders() }),
                 fetch('/api/arb/bindings', { credentials: 'same-origin', headers: getAuthHeaders() }),
                 fetch('/api/arb/positions', { credentials: 'same-origin', headers: getAuthHeaders() }),
                 fetch('/api/arb/conflicts?status=open', { credentials: 'same-origin', headers: getAuthHeaders() }),
+                fetch('/api/arb/auto/status', { credentials: 'same-origin', headers: getAuthHeaders() }),
+                fetch('/api/arb/auto/decisions?limit=25', { credentials: 'same-origin', headers: getAuthHeaders() }),
             ]);
             const sJson = await sRes.json().catch(() => ({}));
             const bJson = await bRes.json().catch(() => ({}));
             const pJson = await pRes.json().catch(() => ({}));
             const cJson = await cRes.json().catch(() => ({}));
+            const asJson = await asRes.json().catch(() => ({}));
+            const adJson = await adRes.json().catch(() => ({}));
             if (sRes.ok && sJson.success) state.status = sJson.data;
             else state.error = sJson.message || `HTTP ${sRes.status}`;
             state.bindings = bRes.ok && Array.isArray(bJson.data) ? bJson.data : [];
             state.positions = pRes.ok && Array.isArray(pJson.data) ? pJson.data : [];
             state.conflicts = cRes.ok && Array.isArray(cJson.data) ? cJson.data : [];
+            state.autoStatus = asRes.ok && asJson.success ? asJson.data : null;
+            state.autoDecisions = adRes.ok && Array.isArray(adJson.data) ? adJson.data : [];
         } catch (err) {
             state.error = err?.message || '读取隔离执行服务状态失败';
         } finally {
@@ -591,6 +808,93 @@
         await refresh();
     }
 
+    async function handleAutoKill() {
+        const reason = $('arb-halt-reason-input')?.value?.trim() || 'operator_auto_kill';
+        const auth = await authorizeHighRiskAction({
+            action: 'auto_kill',
+            title: t('紧急冻结自主套利策略'),
+            message: t('将立即关闭自动开仓并将策略降回影子模式（保留只读监控与人工减险通道）。'),
+            detail: `${t('熔断原因')}: ${reason}`,
+            tone: 'danger',
+        });
+        if (!auth) return;
+        const resp = await fetch('/api/arb/auto/kill', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+            body: JSON.stringify({ reason, ...auth }),
+        });
+        const data = await resp.json().catch(() => ({}));
+        showToast(t('自动策略治理'), data.success ? t('自动策略已紧急冻结并降回影子模式') : t(data.message || '操作失败'), data.success ? 'warning' : 'error');
+        await refresh();
+    }
+
+    async function handleAutoRecoveryLevel(level) {
+        const meta = {
+            resume_monitor: {
+                action: 'auto_recovery_monitor',
+                title: t('一级：恢复只读监控'),
+                message: t('将单独开启第一级「只读监控」授权（仍禁止自动新增风险）。'),
+                tone: 'warning',
+            },
+            allow_manual_derisk: {
+                action: 'auto_recovery_manual_derisk',
+                title: t('二级：授权人工减险'),
+                message: t('将单独开启第二级「人工减险通道」授权（仍禁止自动新增风险）。'),
+                tone: 'warning',
+            },
+            allow_auto_new_risk: {
+                action: 'auto_recovery_new_risk',
+                title: t('三级：开放自动增险'),
+                message: t('须底层 M2.2b 全部核验通过、具备有效自动主体且非零限额，方可开启第三级「自动新增风险」授权。'),
+                tone: 'danger',
+            },
+        }[level];
+        if (!meta) return;
+        const auth = await authorizeHighRiskAction({
+            action: meta.action,
+            title: meta.title,
+            message: meta.message,
+            detail: level,
+            tone: meta.tone,
+        });
+        if (!auth) return;
+        const resp = await fetch('/api/arb/auto/recovery/authorize', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+            body: JSON.stringify({
+                level,
+                rootCauseNote: $('arb-halt-reason-input')?.value?.trim() || level,
+                ...auth,
+            }),
+        });
+        const data = await resp.json().catch(() => ({}));
+        showToast(t('分级恢复授权'), data.success ? t('分级恢复授权已更新') : t(data.message || '操作失败'), data.success ? 'success' : 'error');
+        await refresh();
+    }
+
+    async function handleRevokePrincipal(principalId) {
+        const auth = await authorizeHighRiskAction({
+            action: 'auto_principal_revoke',
+            targetScope: principalId,
+            title: t('吊销独立自动主体身份'),
+            message: t('吊销后该自动主体令牌立即失效，无法再提交任何自动委托。'),
+            detail: principalId,
+            tone: 'danger',
+        });
+        if (!auth) return;
+        const resp = await fetch('/api/arb/auto/principal/revoke', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+            body: JSON.stringify({ principalId, ...auth }),
+        });
+        const data = await resp.json().catch(() => ({}));
+        showToast(t('自动策略治理'), data.success ? t('自动主体已吊销') : t(data.message || '操作失败'), data.success ? 'warning' : 'error');
+        await refresh();
+    }
+
     function init() {
         if (state.initialized) return;
         const pane = $('tab-arb-exec');
@@ -602,6 +906,7 @@
         $('arb-recovery-verify-btn')?.addEventListener('click', () => void handleVerifyRecovery());
         $('arb-recovery-confirm-btn')?.addEventListener('click', () => void handleConfirmRecovery());
         $('arb-binding-save-btn')?.addEventListener('click', () => void handleSaveBinding());
+        $('arb-auto-kill-btn')?.addEventListener('click', () => void handleAutoKill());
 
         pane.addEventListener('click', (e) => {
             const recBtn = e.target.closest('[data-arb-reconcile]');
@@ -612,6 +917,10 @@
             if (clsBtn) { void handlePositionAction('close', clsBtn.dataset.arbClose, clsBtn); return; }
             const cnfBtn = e.target.closest('[data-arb-resolve-conflict]');
             if (cnfBtn) { void handleResolveConflict(cnfBtn.dataset.arbResolveConflict); return; }
+            const autoRecBtn = e.target.closest('[data-arb-auto-recovery]');
+            if (autoRecBtn) { void handleAutoRecoveryLevel(autoRecBtn.dataset.arbAutoRecovery); return; }
+            const revBtn = e.target.closest('[data-arb-revoke-principal]');
+            if (revBtn) { void handleRevokePrincipal(revBtn.dataset.arbRevokePrincipal); return; }
         });
 
         document.addEventListener('quant:locale', () => {

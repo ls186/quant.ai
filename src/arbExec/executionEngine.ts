@@ -114,6 +114,21 @@ export interface ServerQuoteSnapshot {
 	observedAt: number;
 }
 
+export type AutoPrincipalActionVerifier = (
+	tx: Transaction,
+	params: {
+		token: string;
+		principalId: string;
+		action: "open" | "reduce" | "close";
+		targetScope: string;
+		exchanges: ArbVenue[];
+		nowMs: number;
+		proposedNotionalPerLegUsdt?: number;
+		activePositionsCountInTx?: number;
+		currentDailyLossUsdt?: number;
+	},
+) => Promise<void>;
+
 export interface ArbExecutionEngineOptions {
 	db: ArbDbHandle;
 	mode: ArbExecMode;
@@ -194,6 +209,34 @@ export class ArbExecutionEngine {
 	private faultHooks: EngineFaultInjectionHooks;
 	private readonly recoveryVerifyTokens = new Map<string, { operatorId: string; expiresAt: number }>();
 	private writeTxQueue: Promise<unknown> = Promise.resolve();
+	private autoPrincipalVerifier: AutoPrincipalActionVerifier | null = null;
+
+	/**
+	 * Bind the isolated M3.2 automated principal verifier ONCE (strictly scoped to open/reduce/close;
+	 * automated principals can NEVER access binding_save, confirmRecovery, or conflict_resolve).
+	 */
+	registerAutoPrincipalVerifier(verifier: AutoPrincipalActionVerifier): void {
+		if (this.autoPrincipalVerifier) {
+			throw new ArbExecError("自动主体校验器已注册，禁止覆盖", 409, "auto_principal_verifier_already_bound");
+		}
+		this.autoPrincipalVerifier = verifier;
+	}
+
+	hasAutoPrincipalVerifier(): boolean {
+		return this.autoPrincipalVerifier !== null;
+	}
+
+	/**
+	 * Execute a governance write operation inside the engine's serialized write transaction with
+	 * atomic single-writer epoch verification (eliminates TOCTOU & SQLITE_BUSY across M3.2 governance writes).
+	 */
+	runGovernanceWriteTx<T>(fn: (tx: Transaction, nowMs: number) => Promise<T>): Promise<T> {
+		return this.runSerializedWriteTx(async (tx) => {
+			const now = this.nowFn();
+			await this.assertWriterEpochInTx(tx, now);
+			return fn(tx, now);
+		});
+	}
 
 	private runSerializedWriteTx<T>(fn: (tx: Transaction) => Promise<T>): Promise<T> {
 		const run = async (): Promise<T> => {
@@ -822,8 +865,9 @@ export class ArbExecutionEngine {
 		operatorId: string;
 		idempotencyKey: string;
 		planToken: string;
-		stepUpToken: string;
-		confirmPhrase: string;
+		stepUpToken?: string;
+		confirmPhrase?: string;
+		autoPrincipalToken?: string;
 	}): Promise<{
 		accepted: true;
 		replayed: boolean;
@@ -842,6 +886,13 @@ export class ArbExecutionEngine {
 		if (!params.planToken || params.planToken.startsWith("pp_")) {
 			throw new ArbExecError("纸面计划或无效 planToken 禁止提交执行", 422, "paper_plan_not_executable");
 		}
+		const isAutoPrincipal = Boolean(params.autoPrincipalToken);
+		if (isAutoPrincipal && params.stepUpToken) {
+			throw new ArbExecError("禁止混用自动主体令牌与人工二次认证令牌", 400, "mixed_auth_principals_forbidden");
+		}
+		if (isAutoPrincipal && !this.autoPrincipalVerifier) {
+			throw new ArbExecError("自动策略主体校验器未启用，拒绝自动开仓", 403, "auto_principal_not_enabled");
+		}
 
 		const fingerprint = sha256Hex({
 			action: "open",
@@ -858,7 +909,9 @@ export class ArbExecutionEngine {
 		if (this.mode === "off" || this.mode === "paper") {
 			throw new ArbExecError(`当前模式 ${this.mode} 禁止提交真实委托`, 403, `mode_disallows_execution:${this.mode}`);
 		}
-		this.assertConfirmPhrase("open", params.confirmPhrase);
+		if (!isAutoPrincipal) {
+			this.assertConfirmPhrase("open", params.confirmPhrase);
+		}
 		await this.dbHandle.assertWriterEpoch();
 
 		const halt = await this.getHaltState();
@@ -866,6 +919,7 @@ export class ArbExecutionEngine {
 			throw new ArbExecError("隔离执行服务已熔断，禁止新增风险开仓", 403, "arb_service_halted");
 		}
 		await this.enforceDailyLossGuard();
+		const dailyLossPre = await this.computeDailyLossUsdt();
 
 		// Pre-read plan to run read-only freshness & server-side quote checks BEFORE entering write transaction
 		const planPreviewRes = await this.dbHandle.client.execute({
@@ -878,6 +932,12 @@ export class ArbExecutionEngine {
 		}
 		if (String(planRowPre.operator_id) !== params.operatorId) {
 			throw new ArbExecError("禁止提交其他操作员创建的执行计划", 403, "plan_operator_mismatch");
+		}
+		if (isAutoPrincipal && String(planRowPre.role) !== "auto_strategy") {
+			throw new ArbExecError("自动主体禁止消费人工角色创建的执行计划", 403, "auto_cannot_consume_operator_plan");
+		}
+		if (!isAutoPrincipal && String(planRowPre.role) === "auto_strategy") {
+			throw new ArbExecError("人工主体禁止消费自动策略计划", 403, "operator_cannot_consume_auto_plan");
 		}
 		if (planRowPre.consumed_at != null) {
 			throw new ArbExecError("一次性执行计划已被消费，禁止不同幂等键重复使用", 409, "plan_already_consumed");
@@ -974,12 +1034,28 @@ export class ArbExecutionEngine {
 				throw new ArbExecError("一次性执行计划已被消费", 409, "plan_already_consumed");
 			}
 
-			// Consume single-use 60s step-up token INSIDE the SAME transaction (rolled back on any conflict!)
-			await this.stepUpAuth.verifyAndConsumeToken(tx, params.stepUpToken, {
-				operatorId: params.operatorId,
-				action: "open",
-				targetScope: stored.alignment.economicSymbol,
-			});
+			// Consume single-use 60s step-up token OR verify isolated automated principal INSIDE the SAME transaction!
+			if (isAutoPrincipal) {
+				const longNotional = decimalToNumber(mulDec(parseDecimal(longLeg.baseQty), parseDecimal(longLeg.protectiveLimitPrice)));
+				const shortNotional = decimalToNumber(mulDec(parseDecimal(shortLeg.baseQty), parseDecimal(shortLeg.protectiveLimitPrice)));
+				await this.autoPrincipalVerifier!(tx, {
+					token: params.autoPrincipalToken!,
+					principalId: params.operatorId,
+					action: "open",
+					targetScope: stored.alignment.economicSymbol,
+					exchanges: [longLeg.exchange, shortLeg.exchange],
+					nowMs: now,
+					proposedNotionalPerLegUsdt: Math.max(longNotional, shortNotional),
+					activePositionsCountInTx: activeCnt,
+					currentDailyLossUsdt: dailyLossPre,
+				});
+			} else {
+				await this.stepUpAuth.verifyAndConsumeToken(tx, params.stepUpToken || "", {
+					operatorId: params.operatorId,
+					action: "open",
+					targetScope: stored.alignment.economicSymbol,
+				});
+			}
 
 			// Reserve active slot
 			try {
@@ -1155,8 +1231,9 @@ export class ArbExecutionEngine {
 		operatorId: string;
 		idempotencyKey: string;
 		positionId: string;
-		stepUpToken: string;
-		confirmPhrase: string;
+		stepUpToken?: string;
+		confirmPhrase?: string;
+		autoPrincipalToken?: string;
 		protectiveLimitPrice: string;
 	}): Promise<{
 		accepted: true;
@@ -1170,6 +1247,13 @@ export class ArbExecutionEngine {
 		const idemKey = String(params.idempotencyKey || "").trim();
 		if (idemKey.length < 8 || idemKey.length > 128) {
 			throw new ArbExecError("必须提供 8–128 字符的 Idempotency-Key", 400, "invalid_idempotency_key");
+		}
+		const isAutoPrincipal = Boolean(params.autoPrincipalToken);
+		if (isAutoPrincipal && params.stepUpToken) {
+			throw new ArbExecError("禁止混用自动主体令牌与人工二次认证令牌", 400, "mixed_auth_principals_forbidden");
+		}
+		if (isAutoPrincipal && !this.autoPrincipalVerifier) {
+			throw new ArbExecError("自动策略主体校验器未启用，拒绝自动减险", 403, "auto_principal_not_enabled");
 		}
 		const cleanLimitPrice = assertPositiveDecimalPrice(params.protectiveLimitPrice, "protectiveLimitPrice");
 		const fingerprint = sha256Hex({
@@ -1198,7 +1282,9 @@ export class ArbExecutionEngine {
 		if (this.mode === "off" || this.mode === "paper") {
 			throw new ArbExecError(`当前模式 ${this.mode} 禁止提交减险委托`, 403, `mode_disallows_execution:${this.mode}`);
 		}
-		this.assertConfirmPhrase("reduce", params.confirmPhrase);
+		if (!isAutoPrincipal) {
+			this.assertConfirmPhrase("reduce", params.confirmPhrase);
+		}
 
 		const operationId = `op_${randomUUID().replace(/-/g, "").slice(0, 14)}`;
 		const pendingStatuses = new Set<ArbLegOrderStatus>(["INTENT_CREATED", "SEND_STARTED", "ACKED", "PARTIALLY_FILLED", "CANCEL_PENDING", "UNKNOWN_OUTCOME"]);
@@ -1280,11 +1366,22 @@ export class ArbExecutionEngine {
 				}
 			}
 
-			await this.stepUpAuth.verifyAndConsumeToken(tx, params.stepUpToken, {
-				operatorId: params.operatorId,
-				action: "reduce",
-				targetScope: params.positionId,
-			});
+			if (isAutoPrincipal) {
+				await this.autoPrincipalVerifier!(tx, {
+					token: params.autoPrincipalToken!,
+					principalId: params.operatorId,
+					action: "reduce",
+					targetScope: pos.economicSymbol,
+					exchanges: [pos.longExchange, pos.shortExchange],
+					nowMs: now,
+				});
+			} else {
+				await this.stepUpAuth.verifyAndConsumeToken(tx, params.stepUpToken || "", {
+					operatorId: params.operatorId,
+					action: "reduce",
+					targetScope: params.positionId,
+				});
+			}
 
 			await tx.execute({
 				sql: `INSERT INTO arb_operations (
@@ -1405,8 +1502,9 @@ export class ArbExecutionEngine {
 		operatorId: string;
 		idempotencyKey: string;
 		positionId: string;
-		stepUpToken: string;
-		confirmPhrase: string;
+		stepUpToken?: string;
+		confirmPhrase?: string;
+		autoPrincipalToken?: string;
 		longCloseLimitPrice: string;
 		shortCloseLimitPrice: string;
 	}): Promise<{
@@ -1419,6 +1517,13 @@ export class ArbExecutionEngine {
 		const idemKey = String(params.idempotencyKey || "").trim();
 		if (idemKey.length < 8 || idemKey.length > 128) {
 			throw new ArbExecError("必须提供 8–128 字符的 Idempotency-Key", 400, "invalid_idempotency_key");
+		}
+		const isAutoPrincipal = Boolean(params.autoPrincipalToken);
+		if (isAutoPrincipal && params.stepUpToken) {
+			throw new ArbExecError("禁止混用自动主体令牌与人工二次认证令牌", 400, "mixed_auth_principals_forbidden");
+		}
+		if (isAutoPrincipal && !this.autoPrincipalVerifier) {
+			throw new ArbExecError("自动策略主体校验器未启用，拒绝自动平仓", 403, "auto_principal_not_enabled");
 		}
 		const cleanLongPx = assertPositiveDecimalPrice(params.longCloseLimitPrice, "longCloseLimitPrice");
 		const cleanShortPx = assertPositiveDecimalPrice(params.shortCloseLimitPrice, "shortCloseLimitPrice");
@@ -1448,7 +1553,9 @@ export class ArbExecutionEngine {
 		if (this.mode === "off" || this.mode === "paper") {
 			throw new ArbExecError(`当前模式 ${this.mode} 禁止提交平仓委托`, 403, `mode_disallows_execution:${this.mode}`);
 		}
-		this.assertConfirmPhrase("close", params.confirmPhrase);
+		if (!isAutoPrincipal) {
+			this.assertConfirmPhrase("close", params.confirmPhrase);
+		}
 
 		const operationId = `op_${randomUUID().replace(/-/g, "").slice(0, 14)}`;
 		const pendingStatuses = new Set<ArbLegOrderStatus>(["INTENT_CREATED", "SEND_STARTED", "ACKED", "PARTIALLY_FILLED", "CANCEL_PENDING", "UNKNOWN_OUTCOME"]);
@@ -1529,11 +1636,22 @@ export class ArbExecutionEngine {
 				if (!bS.allowed) throw new ArbExecError(`做空所平仓出口配额暂满: ${bS.reason}`, 429, bS.reason || "de_risk_budget_full");
 			}
 
-			await this.stepUpAuth.verifyAndConsumeToken(tx, params.stepUpToken, {
-				operatorId: params.operatorId,
-				action: "close",
-				targetScope: params.positionId,
-			});
+			if (isAutoPrincipal) {
+				await this.autoPrincipalVerifier!(tx, {
+					token: params.autoPrincipalToken!,
+					principalId: params.operatorId,
+					action: "close",
+					targetScope: pos.economicSymbol,
+					exchanges: [pos.longExchange, pos.shortExchange],
+					nowMs: now,
+				});
+			} else {
+				await this.stepUpAuth.verifyAndConsumeToken(tx, params.stepUpToken || "", {
+					operatorId: params.operatorId,
+					action: "close",
+					targetScope: params.positionId,
+				});
+			}
 
 			await tx.execute({
 				sql: `INSERT INTO arb_operations (

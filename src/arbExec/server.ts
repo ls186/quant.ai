@@ -11,9 +11,25 @@
 
 import { randomUUID } from "node:crypto";
 import { type Context, Hono } from "hono";
+import {
+	ArbAutoStrategyController,
+	type ArbAutoCandidateInput,
+	type ArbExitArbitrationInput,
+	arbitrateArbExitPriority,
+	type ShadowHoldoutSample,
+	validateCandidateInput,
+	validateFrozenStrategyRule,
+} from "./autoStrategy";
 import { ArbExecError, type ArbExecutionEngine } from "./executionEngine";
 import { IpcHmacVerifier, StepUpAuthError } from "./stepUpAuth";
-import type { ArbAccountProofInput, ArbHighRiskAction } from "./types";
+import type {
+	ArbAccountProofInput,
+	ArbAutoPrincipalAction,
+	ArbAutoRecoveryLevel,
+	ArbAutoStrategyMode,
+	ArbHighRiskAction,
+	FrozenArbStrategyRule,
+} from "./types";
 
 const MAX_ARB_BODY_BYTES = 32_768;
 
@@ -80,6 +96,7 @@ function errorEnvelope(c: Context, err: unknown) {
 export interface ArbExecServerOptions {
 	engine: ArbExecutionEngine;
 	ipcSecret: string;
+	autoController?: ArbAutoStrategyController;
 	nowMs?: () => number;
 }
 
@@ -89,6 +106,8 @@ export interface ArbExecServerOptions {
 export function createArbExecServerApp(options: ArbExecServerOptions) {
 	const app = new Hono();
 	const engine = options.engine;
+	const autoController = options.autoController
+		?? (!engine.hasAutoPrincipalVerifier() ? new ArbAutoStrategyController({ engine, nowMs: options.nowMs }) : null);
 	const verifier = new IpcHmacVerifier(options.ipcSecret, options.nowMs);
 
 	// Mandatory HMAC IPC middleware on ALL routes (reads raw body once and stores parsed text on context)
@@ -214,7 +233,20 @@ export function createArbExecServerApp(options: ArbExecServerOptions) {
 		try {
 			const body = parseBody(c);
 			const allowedActions = new Set<ArbHighRiskAction>([
-				"open", "reduce", "close", "halt", "recovery_confirm", "binding_save", "conflict_resolve",
+				"open",
+				"reduce",
+				"close",
+				"halt",
+				"recovery_confirm",
+				"binding_save",
+				"conflict_resolve",
+				"auto_kill",
+				"auto_config",
+				"auto_principal_issue",
+				"auto_principal_revoke",
+				"auto_recovery_monitor",
+				"auto_recovery_manual_derisk",
+				"auto_recovery_new_risk",
 			]);
 			const action = String(body.action || "") as ArbHighRiskAction;
 			if (!allowedActions.has(action)) {
@@ -425,6 +457,200 @@ export function createArbExecServerApp(options: ArbExecServerOptions) {
 				confirmPhrase: String(body.confirmPhrase || ""),
 			});
 			return okEnvelope(c, resolved);
+		} catch (err) {
+			return errorEnvelope(c, err);
+		}
+	});
+
+	// =========================================================================
+	// M3.2 AUTONOMOUS ARBITRAGE STRATEGY GOVERNANCE ROUTES (DEFAULT OFF / SHADOW)
+	// =========================================================================
+	const requireAutoController = (): ArbAutoStrategyController => {
+		if (!autoController) {
+			throw new ArbExecError("自主套利策略治理控制器未挂载", 503, "auto_controller_not_attached");
+		}
+		return autoController;
+	};
+
+	app.get("/auto/status", async (c) => {
+		try {
+			return okEnvelope(c, await requireAutoController().getState());
+		} catch (err) {
+			return errorEnvelope(c, err);
+		}
+	});
+
+	app.get("/auto/decisions", async (c) => {
+		try {
+			const limit = Number(c.req.query("limit") ?? 50);
+			return okEnvelope(c, await requireAutoController().listDecisions(Number.isFinite(limit) ? limit : 50));
+		} catch (err) {
+			return errorEnvelope(c, err);
+		}
+	});
+
+	app.get("/auto/shadow-runs", async (c) => {
+		try {
+			const limit = Number(c.req.query("limit") ?? 20);
+			return okEnvelope(c, await requireAutoController().listShadowRuns(Number.isFinite(limit) ? limit : 20));
+		} catch (err) {
+			return errorEnvelope(c, err);
+		}
+	});
+
+	app.post("/auto/evaluate", async (c) => {
+		try {
+			const body = parseBody(c);
+			const ctrl = requireAutoController();
+			if (body.exitInput !== undefined) {
+				if (!body.exitInput || typeof body.exitInput !== "object" || Array.isArray(body.exitInput)) {
+					throw new ArbExecError("exitInput 必须为合法对象", 400, "invalid_auto_evaluate_input");
+				}
+				const st = await ctrl.getState();
+				const exitDecision = arbitrateArbExitPriority(body.exitInput as ArbExitArbitrationInput, st.rule);
+				return okEnvelope(c, { exitDecision });
+			}
+			const candCheck = validateCandidateInput(body.candidate);
+			if (!candCheck.ok) {
+				throw new ArbExecError(`candidate 参数无效: ${candCheck.reasons.join(", ")}`, 400, "invalid_auto_evaluate_input");
+			}
+			const result = await ctrl.evaluateCandidateReadOnly(candCheck.candidate as ArbAutoCandidateInput);
+			return okEnvelope(c, result, 200, result.reasonCodes);
+		} catch (err) {
+			return errorEnvelope(c, err);
+		}
+	});
+
+	app.post("/auto/shadow-simulate", async (c) => {
+		try {
+			const body = parseBody(c);
+			if (!Array.isArray(body.samples) || body.samples.length === 0 || body.samples.length > 500) {
+				throw new ArbExecError("samples 必须为 1–500 条影子样本数组", 400, "invalid_shadow_samples");
+			}
+			const splitMs = Number(body.holdoutSplitAtMs);
+			if (!Number.isFinite(splitMs)) {
+				throw new ArbExecError("holdoutSplitAtMs 必须为有效时间戳", 400, "invalid_holdout_split");
+			}
+			let minHoldout: number | undefined;
+			if (body.minHoldoutAdmittedSamples !== undefined) {
+				const parsedMin = Number(body.minHoldoutAdmittedSamples);
+				if (!Number.isInteger(parsedMin) || parsedMin < 1) {
+					throw new ArbExecError("minHoldoutAdmittedSamples 必须为正整数", 400, "invalid_min_holdout_samples");
+				}
+				minHoldout = parsedMin;
+			}
+			const res = await requireAutoController().runAndArchiveShadowHoldout({
+				holdoutSplitAtMs: splitMs,
+				samples: body.samples as ShadowHoldoutSample[],
+				minHoldoutAdmittedSamples: minHoldout,
+			});
+			return okEnvelope(c, res, 200, res.report.promotionBlockingReasons);
+		} catch (err) {
+			return errorEnvelope(c, err);
+		}
+	});
+
+	app.post("/auto/kill", async (c) => {
+		try {
+			const body = parseBody(c);
+			const st = await requireAutoController().killAutoStrategy({
+				operatorId: getActor(c),
+				reason: String(body.reason || "operator_auto_kill"),
+				stepUpToken: String(body.stepUpToken || c.req.header("x-arb-step-up-token") || ""),
+				confirmPhrase: String(body.confirmPhrase || ""),
+			});
+			return okEnvelope(c, st);
+		} catch (err) {
+			return errorEnvelope(c, err);
+		}
+	});
+
+	app.post("/auto/config", async (c) => {
+		try {
+			const body = parseBody(c);
+			const modeRaw = body.strategyMode !== undefined ? String(body.strategyMode) : undefined;
+			if (modeRaw !== undefined && !["off", "shadow", "active"].includes(modeRaw)) {
+				throw new ArbExecError("strategyMode 仅支持 off / shadow / active", 400, "invalid_strategy_mode");
+			}
+			if (body.rule !== undefined) {
+				const ruleCheck = validateFrozenStrategyRule(body.rule);
+				if (!ruleCheck.ok) {
+					throw new ArbExecError(`rule 字段校验未通过: ${ruleCheck.reasons.join(", ")}`, 400, "invalid_rule_object");
+				}
+			}
+			const st = await requireAutoController().updateConfig({
+				operatorId: getActor(c),
+				stepUpToken: String(body.stepUpToken || c.req.header("x-arb-step-up-token") || ""),
+				confirmPhrase: String(body.confirmPhrase || ""),
+				autoEnabled: typeof body.autoEnabled === "boolean" ? body.autoEnabled : undefined,
+				strategyMode: modeRaw as ArbAutoStrategyMode | undefined,
+				rule: body.rule as FrozenArbStrategyRule | undefined,
+			});
+			return okEnvelope(c, st);
+		} catch (err) {
+			return errorEnvelope(c, err);
+		}
+	});
+
+	app.post("/auto/principal/issue", async (c) => {
+		try {
+			const body = parseBody(c);
+			if (!Array.isArray(body.allowedActions) || !Array.isArray(body.allowedSymbols) || !Array.isArray(body.allowedExchanges)) {
+				throw new ArbExecError("缺少合法的 allowedActions / allowedSymbols / allowedExchanges 数组", 400, "invalid_principal_params");
+			}
+			let ttlMs: number | undefined;
+			if (body.ttlMs !== undefined) {
+				const parsedTtl = Number(body.ttlMs);
+				if (!Number.isFinite(parsedTtl)) {
+					throw new ArbExecError("ttlMs 必须为有限毫秒数", 400, "invalid_principal_ttl");
+				}
+				ttlMs = parsedTtl;
+			}
+			const res = await requireAutoController().issuePrincipal({
+				operatorId: getActor(c),
+				stepUpToken: String(body.stepUpToken || c.req.header("x-arb-step-up-token") || ""),
+				confirmPhrase: String(body.confirmPhrase || ""),
+				allowedActions: body.allowedActions as ArbAutoPrincipalAction[],
+				allowedSymbols: body.allowedSymbols.map(String),
+				allowedExchanges: body.allowedExchanges as ("binance" | "okx" | "gate")[],
+				ttlMs,
+			});
+			return okEnvelope(c, res, 201);
+		} catch (err) {
+			return errorEnvelope(c, err);
+		}
+	});
+
+	app.post("/auto/principal/revoke", async (c) => {
+		try {
+			const body = parseBody(c);
+			const res = await requireAutoController().revokePrincipal({
+				operatorId: getActor(c),
+				principalId: String(body.principalId || ""),
+				stepUpToken: String(body.stepUpToken || c.req.header("x-arb-step-up-token") || ""),
+				confirmPhrase: String(body.confirmPhrase || ""),
+			});
+			return okEnvelope(c, res);
+		} catch (err) {
+			return errorEnvelope(c, err);
+		}
+	});
+
+	app.post("/auto/recovery/authorize", async (c) => {
+		try {
+			const body = parseBody(c);
+			const level = String(body.level || "") as ArbAutoRecoveryLevel;
+			if (!["resume_monitor", "allow_manual_derisk", "allow_auto_new_risk"].includes(level)) {
+				throw new ArbExecError("level 仅支持 resume_monitor / allow_manual_derisk / allow_auto_new_risk", 400, "invalid_recovery_level");
+			}
+			const st = await requireAutoController().authorizeRecoveryLevel({
+				operatorId: getActor(c),
+				level,
+				stepUpToken: String(body.stepUpToken || c.req.header("x-arb-step-up-token") || ""),
+				confirmPhrase: String(body.confirmPhrase || ""),
+				rootCauseNote: typeof body.rootCauseNote === "string" ? body.rootCauseNote : undefined,
+			});
+			return okEnvelope(c, st);
 		} catch (err) {
 			return errorEnvelope(c, err);
 		}
