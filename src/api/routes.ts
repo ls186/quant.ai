@@ -20,6 +20,7 @@ import { createQuantHoldingRoutes } from "./quantHoldingRoutes";
 import { createMarketBoardRoutes } from "./marketBoardRoutes";
 import { createBoardResearchRoutes } from "./boardResearchRoutes";
 import { createArbPaperRoutes } from "./arbPaperRoutes";
+import { createArbProxyRoutes } from "./arbProxyRoutes";
 import { unifiedLabMutex } from "../services/labMutex";
 import { getAuthTokenTtlMs } from "../config/auth";
 import { DASHBOARD_SETTINGS, validateDashboardSettings } from "../config/dashboardSettings";
@@ -13456,6 +13457,12 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 		return auth.ok ? undefined : auth.response;
 	}, {
 		resolvePrincipalKey: resolveStableBoardPrincipal,
+	}));
+	app.route('/api/arb', createArbProxyRoutes(c => {
+		const auth = requireDashboardAuth(c);
+		return auth.ok ? undefined : auth.response;
+	}, {
+		resolveActor: resolveStableBoardPrincipal,
 	}));
 
 	app.get("/api/backtest/intelligent", async (c) => {

@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-asset-version="20261231-boards18">
+<html lang="zh-CN" data-asset-version="20261231-boards21">
     <head>
         <meta charset="UTF-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, user-scalable=yes">
@@ -9,7 +9,7 @@
         <link rel="preload" as="script" href="/js/main.js?v=20261229-audit69b">
 
         <link rel="stylesheet" href="/assets/fonts/fonts.css?v=20261209-woff2">
-        <link rel="stylesheet" href="/css/main.css?v=20261225-polish2">
+        <link rel="stylesheet" href="/css/main.css?v=20261231-boards21">
         <link rel="stylesheet" href="/css/tabs.css?v=20261215-nav-order">
         <link rel="stylesheet" href="/css/quant-workspace.css?v=20261221-native1">
 
@@ -938,7 +938,7 @@
                 </div>
 
                 <!-- TAB: REALTIME MARKET BOARDS & AI PORTFOLIO -->
-                <div id="tab-boards" class="main-tab-pane" data-board-style="/css/market-boards.css?v=20261231-boards18" data-board-script="/js/market-boards.js?v=20261231-boards18">
+                <div id="tab-boards" class="main-tab-pane" data-board-style="/css/market-boards.css?v=20261231-boards21" data-board-script="/js/market-boards.js?v=20261231-boards21">
                     <div id="mb-load-error" role="alert" hidden>
                         <button type="button" class="cyber-btn" id="mb-load-retry" data-readonly-exempt="1" data-i18n>榜单资源加载失败，点击重试</button>
                     </div>
@@ -2462,6 +2462,7 @@
                                 <div class="config-category-group" role="group" aria-label="连接与系统">
                                     <span class="config-category-heading" aria-hidden="true">连接与系统</span>
                                     <button type="button" class="tab-btn" data-tab="tab-exchange">交易所</button>
+                                    <button type="button" class="tab-btn" data-tab="tab-arb-exec" data-i18n>跨所套利执行（隔离）</button>
                                     <button type="button" class="tab-btn" data-tab="tab-notification">外部通知</button>
                                     <button type="button" class="tab-btn" data-tab="tab-system-advanced">系统设置</button>
                                 </div>
@@ -2585,6 +2586,134 @@
 <div id="tab-stock-advanced" class="tab-pane"><p class="cfg-group-note">集中管理美股与代币化合约背景分析、行情采样与决策预算参数；各项保存后按标注重载或重启生效。</p></div>
 <div id="tab-system-advanced" class="tab-pane"><div id="tab-session" class="embedded-config-section"><section class="config-field-section"><h4>管理员登录</h4><div class="cfg-grid"><label class="cfg-item" title="默认24小时，允许1分钟至30天。保存后新登录签发的令牌采用该时长；现有令牌不续期。关闭标签页后仍需重新登录。"><span class="stat-label">登录有效期（小时）</span><input id="cfg-AUTH_TOKEN_TTL_HOURS" data-dashboard-setting class="cyber-input" type="number" value="24" step="any" min="0.016666666666666666" max="720"></label></div></section>
 <p class="cfg-group-note">保存后下一次登录生效；不会延长当前登录。管理密码仍在服务器环境中配置。</p><div class="config-section-save"><span class="config-save-status" data-config-status-for="tab-session">未加载</span><button type="button" class="cyber-btn config-save-action config-scope-save" data-config-save-scope="tab-session">保存并生效</button></div></div></div>
+
+<div id="tab-arb-exec" class="tab-pane">
+    <p class="cfg-group-note" data-i18n>独立进程与独立账本（arb.db）隔离治理界面：默认关闭（mode=off），实盘上限默认 0，严禁通过浏览器切换实盘模式或展示明文 API 密钥。所有高危动作均须经过独立口令二次认证（60 秒一次性单动作令牌）与中文逐字确认短语。</p>
+    <div class="arb-toolbar-row">
+        <div id="arb-exec-egress-strip" class="arb-egress-strip"></div>
+        <button type="button" id="arb-exec-refresh-btn" class="cyber-btn" data-readonly-exempt="1" data-i18n>刷新隔离状态</button>
+    </div>
+
+    <section class="config-field-section">
+        <h4 data-i18n>运行隔离总览与风控底线</h4>
+        <div id="arb-exec-status-summary"></div>
+    </section>
+
+    <section class="config-field-section">
+        <h4 data-i18n>独立二次认证与熔断恢复接管</h4>
+        <div class="cfg-grid arb-controls-grid">
+            <label class="cfg-item">
+                <span class="stat-label" data-i18n>隔离套利独立管理口令（仅内存瞬时验证，不落盘）</span>
+                <input type="password" id="arb-step-up-password" class="cyber-input" data-readonly-exempt="1" autocomplete="new-password" placeholder="ARB_ADMIN_PASSWORD" />
+            </label>
+            <label class="cfg-item">
+                <span class="stat-label" data-i18n>熔断或恢复原因说明</span>
+                <input type="text" id="arb-halt-reason-input" class="cyber-input" data-readonly-exempt="1" maxlength="160" placeholder="例如：核对交易所异常减仓" />
+            </label>
+            <label class="cfg-item">
+                <span class="stat-label" data-i18n>平多保护卖底价 / 减险限价 (USDT)</span>
+                <input type="number" id="arb-derisk-long-limit-price" class="cyber-input mono" data-readonly-exempt="1" step="any" min="0.00000001" placeholder="输入多腿保护限价" />
+            </label>
+            <label class="cfg-item">
+                <span class="stat-label" data-i18n>平空保护买顶价 (USDT)</span>
+                <input type="number" id="arb-derisk-short-limit-price" class="cyber-input mono" data-readonly-exempt="1" step="any" min="0.00000001" placeholder="输入空腿保护限价" />
+            </label>
+        </div>
+        <div class="arb-action-bar">
+            <button type="button" id="arb-halt-trigger-btn" class="cyber-btn btn-danger" data-readonly-exempt="1" data-i18n>紧急熔断（禁增险）</button>
+            <button type="button" id="arb-recovery-verify-btn" class="cyber-btn btn-muted" data-readonly-exempt="1" data-i18n>恢复前核验（只读）</button>
+            <button type="button" id="arb-recovery-confirm-btn" class="cyber-btn config-save-action" disabled data-i18n>确认解除熔断</button>
+        </div>
+        <div id="arb-exec-recovery-status" style="margin-top:8px;"></div>
+    </section>
+
+    <section class="config-field-section">
+        <h4 data-i18n>三所隔离交易子账户绑定（仅脱敏指纹与权限证明）</h4>
+        <div class="arb-table-wrap">
+            <table class="cyber-table">
+                <thead>
+                    <tr>
+                        <th data-i18n>目标交易所</th>
+                        <th data-i18n>账户别名 / 网络</th>
+                        <th data-i18n>UID / 抵押域</th>
+                        <th data-i18n>脱敏指纹 / 代次</th>
+                        <th data-i18n>准入状态</th>
+                        <th data-i18n>核验说明</th>
+                    </tr>
+                </thead>
+                <tbody id="arb-exec-bindings-body"></tbody>
+            </table>
+        </div>
+        <details class="advanced-settings-section" style="margin-top:10px;">
+            <summary data-i18n>登记或刷新隔离账户身份绑定（需先解锁编辑）</summary>
+            <div class="cfg-grid" style="margin-top:10px;">
+                <label class="cfg-item">
+                    <span class="stat-label" data-i18n>目标交易所</span>
+                    <select id="arb-bind-exchange" class="cyber-input">
+                        <option value="binance">Binance</option>
+                        <option value="okx">OKX</option>
+                        <option value="gate">Gate.io</option>
+                    </select>
+                </label>
+                <label class="cfg-item">
+                    <span class="stat-label" data-i18n>网络类型</span>
+                    <select id="arb-bind-network" class="cyber-input">
+                        <option value="testnet">Testnet</option>
+                        <option value="mainnet">Mainnet</option>
+                    </select>
+                </label>
+                <label class="cfg-item">
+                    <span class="stat-label" data-i18n>子账户别名</span>
+                    <input type="text" id="arb-bind-alias" class="cyber-input" maxlength="40" placeholder="binance-arb-test" />
+                </label>
+                <label class="cfg-item">
+                    <span class="stat-label" data-i18n>隔离交易 UID</span>
+                    <input type="text" id="arb-bind-uid" class="cyber-input mono" maxlength="48" placeholder="sub_uid_1001" />
+                </label>
+                <label class="cfg-item">
+                    <span class="stat-label" data-i18n>独立保证金抵押域</span>
+                    <input type="text" id="arb-bind-margin-domain" class="cyber-input mono" maxlength="48" placeholder="sub_margin_1001" />
+                </label>
+                <label class="cfg-item">
+                    <span class="stat-label" data-i18n>API Key 脱敏指纹 (SHA-256)</span>
+                    <input type="text" id="arb-bind-fingerprint" class="cyber-input mono" maxlength="64" placeholder="≥16 位哈希指纹（禁止填明文密钥）" />
+                </label>
+                <label class="cfg-item">
+                    <span class="stat-label" data-i18n>官方交易端点 URL</span>
+                    <input type="text" id="arb-bind-endpoint" class="cyber-input mono" maxlength="128" placeholder="https://demo-fapi.binance.com" />
+                </label>
+            </div>
+            <div class="config-section-save" style="margin-top:8px;">
+                <span class="text-dim" style="font-size:11.5px;" data-i18n>提币与划转权限须已关闭、双向持仓+全仓模式、与主系统零重合。</span>
+                <button type="button" id="arb-binding-save-btn" class="cyber-btn config-save-action" data-i18n>核验并保存隔离绑定</button>
+            </div>
+        </details>
+    </section>
+
+    <section class="config-field-section">
+        <h4 data-i18n>四维组合状态与人工应急接管</h4>
+        <div class="arb-table-wrap">
+            <table class="cyber-table">
+                <thead>
+                    <tr>
+                        <th data-i18n>标的 / 组合 ID</th>
+                        <th data-i18n>双腿证实持仓</th>
+                        <th data-i18n>组合状态</th>
+                        <th data-i18n>核账状态</th>
+                        <th data-i18n>最坏预留敞口</th>
+                        <th data-i18n>应急接管</th>
+                    </tr>
+                </thead>
+                <tbody id="arb-exec-positions-body"></tbody>
+            </table>
+        </div>
+    </section>
+
+    <section class="config-field-section">
+        <h4 data-i18n>不可变账单冲突队列（人工复核）</h4>
+        <div id="arb-exec-conflicts-box"></div>
+    </section>
+</div>
 
 
                             <!-- 中文注释：全局账户与风控底线（15m 量化、4H 引擎与 AI 循环共用） -->
@@ -4608,7 +4737,7 @@
             </div>
         </div>
     </dialog>
-    <script src="/locales/en-US.js?v=20261231-boards18"></script>
+    <script src="/locales/en-US.js?v=20261231-boards21"></script>
     <script src="/locales/modules-en-US.js?v=20261231-boards16"></script>
     <script src="/js/shared/module-locale.js?v=20261221-ui4"></script>
     <script src="/js/shared/i18n.js?v=20261213-modules"></script>
@@ -5469,12 +5598,12 @@
     <!-- TOAST CONTAINER -->
     <div class="toast-container" id="toast-container" role="status" aria-atomic="false"></div>
 
-    <script src="/js/shared/ui-core.js?v=20261231-boards18"></script>
+    <script src="/js/shared/ui-core.js?v=20261231-boards21"></script>
     <script src="/js/shared/screen-controls.js?v=20261217-chart-kit2"></script>
     <script src="/js/shared/trading-chart-kit.js?v=20261231-boards10"></script>
     <script src="/js/shared/trading-calendar.js?v=20261219-eq3eng1"></script>
     <script src="/js/operational-review.js?v=20261225-polish1"></script>
-    <script src="/js/tabs.js?v=20261231-boards13"></script>
+    <script src="/js/tabs.js?v=20261231-boards21"></script>
     <script src="/js/global-risk-preview.js?v=20260921"></script>
     <script src="/js/trading-audit-ui.js?v=20261223-aiwb1"></script>
     <script src="/js/entry-sizing.js?v=20261213-modules"></script>
@@ -5499,6 +5628,7 @@
     <script src="/js/scanner-lab.js?v=20261231-boards13"></script>
     <script src="/js/capital-scaling.js?v=20261214-portfolio-audit2"></script>
     <script src="/js/config-quick-copilot.js?v=20261225-polish1"></script>
+    <script src="/js/arb-exec-panel.js?v=20261231-boards21"></script>
     <script src="/js/dashboard-overview.js?v=20261222-openorders1"></script>
     <script src="/js/ai-decision-workbench.js?v=20261229-audit69"></script>
     <script src="/js/position-ops-drawer.js?v=20261221-native1"></script>

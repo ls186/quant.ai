@@ -91,6 +91,7 @@ export const safetySuites = {
     'usEquityP0P1Hardening.test.ts',
     'marketBoards.test.ts',
     'arbPaperAndReplay.test.ts',
+    'arbExecIsolation.test.ts',
   ],
   resources: [
     'resourceMonitor.test.ts',

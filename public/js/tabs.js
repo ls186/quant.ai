@@ -191,6 +191,10 @@
             const targetPane = document.getElementById(targetSubTab);
             return runLoader(targetPane, () => window.monitor?.loadNewsInsightStatus?.({ silent: true }), subTabLoadingText[targetSubTab]);
         }
+        if (targetSubTab === 'tab-arb-exec') {
+            const targetPane = document.getElementById(targetSubTab);
+            return runLoader(targetPane, () => window.ArbExecPanel?.refresh?.(), '正在加载隔离套利执行状态…');
+        }
         const scannerTabs = new Set(['tab-account-risk', 'tab-scanner', 'tab-symbol-filter', 'tab-filter-config']);
         if (!scannerTabs.has(targetSubTab)) return Promise.resolve();
         const targetPane = document.getElementById(targetSubTab);

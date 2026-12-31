@@ -6358,3 +6358,91 @@ html:lang(en) :is(.cfg-item, .panel-header, .quant-heading) > .cyber-btn {
     color: var(--text-main);
     font-family: var(--font-mono), var(--font-cn-mono);
 }
+
+/* Batch 07 Isolated Arbitrage Execution Config Panel */
+.arb-toolbar-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 12px;
+}
+.arb-toolbar-row .cyber-btn {
+    margin: 0;
+    min-height: 38px;
+}
+.arb-egress-strip {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+}
+.arb-egress-strip .qs-badge {
+    gap: 4px;
+}
+.arb-table-btn {
+    box-sizing: border-box;
+    margin: 0;
+    height: 32px;
+    min-height: 32px;
+    padding: 0 10px;
+    font-size: 11px;
+    white-space: nowrap;
+}
+.arb-status-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+    gap: 10px;
+}
+.arb-controls-grid .cfg-item {
+    justify-content: space-between;
+}
+#tab-arb-exec .cyber-input {
+    margin: 0;
+    min-height: 38px;
+    box-sizing: border-box;
+}
+.arb-action-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 10px;
+    align-items: center;
+}
+.arb-action-bar .cyber-btn {
+    margin: 0;
+    min-height: 38px;
+}
+.arb-table-wrap {
+    width: 100%;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+}
+.arb-conflict-item {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 10px;
+    margin-bottom: 6px;
+    border-radius: 6px;
+    border: 1px solid rgba(255, 42, 42, 0.34);
+    background: rgba(255, 42, 42, 0.08);
+}
+@media (max-width: 768px) {
+    .arb-toolbar-row .cyber-btn,
+    .arb-action-bar .cyber-btn,
+    #tab-arb-exec .cyber-input,
+    .arb-table-btn {
+        min-height: 44px;
+    }
+    .arb-table-btn {
+        height: auto;
+        padding: 6px 12px;
+    }
+    .arb-action-bar .cyber-btn {
+        flex: 1 1 140px;
+    }
+}

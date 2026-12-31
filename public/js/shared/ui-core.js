@@ -243,7 +243,7 @@
     // Intercept global window.fetch lightly to:
     // 1. Track backend /api/ sync health & 401 session sync
     // 2. Enforce system-wide write-operation duplicate guard & waiting overlay for all POST/PUT/PATCH/DELETE mutations
-    const WRITE_OVERLAY_SKIP_RE = /(\/preview|\/arb-paper\/(preview|simulate)(?:$|\?)|\/selections\/resolve|\/watchlist\/evaluate|\/board-research\/(observations|runs(\/[^/]+\/cancel)?)(?:$|\?)|\/config\/copilot|\/validate|\/precheck|\/analyze|\/diagnose|\/diagnostic|\/backtest(\/|$)|\/quant-lab\/(run|parse-prompt|diagnose|verify)|\/scanner-lab\/run|\/parse-prompt|\/recommend|\/replay|\/simulate|\/login|\/logout|\/auth\/|\/health|\/heartbeat|\/verify-token)/i;
+    const WRITE_OVERLAY_SKIP_RE = /(\/preview|\/arb-paper\/(preview|simulate)(?:$|\?)|\/arb\/(positions\/preview|recovery\/verify|auth\/step-up|positions\/[^/]+\/reconcile)(?:$|\?)|\/selections\/resolve|\/watchlist\/evaluate|\/board-research\/(observations|runs(\/[^/]+\/cancel)?)(?:$|\?)|\/config\/copilot|\/validate|\/precheck|\/analyze|\/diagnose|\/diagnostic|\/backtest(\/|$)|\/quant-lab\/(run|parse-prompt|diagnose|verify)|\/scanner-lab\/run|\/parse-prompt|\/recommend|\/replay|\/simulate|\/login|\/logout|\/auth\/|\/health|\/heartbeat|\/verify-token)/i;
     const inFlightAutoWrites = new Set();
     let explicitGuardDepth = 0;
 
@@ -275,6 +275,13 @@
 
     function inferWriteActionLabel(pathname, method) {
         const p = String(pathname || '').toLowerCase();
+        if (p.includes('/api/arb/')) {
+            if (p.includes('/halt') || p.includes('/recovery')) return '正在更新隔离套利熔断状态...';
+            if (p.includes('/bindings')) return '正在核验并保存隔离账户绑定...';
+            if (p.includes('/reduce') || p.includes('/close')) return '正在提交隔离套利减险/平仓指令...';
+            if (p.includes('/conflicts')) return '正在提交账单冲突人工复核...';
+            return '正在提交隔离套利执行指令...';
+        }
         if (p.includes('/open-position') || p.endsWith('/open')) return '正在提交开仓并挂载原生保护单...';
         if (p.includes('/protection')) return '正在同步交易所原生止损与止盈...';
         if (p.includes('/verify-protection')) return '正在核验交易所原生止损状态...';
@@ -378,17 +385,29 @@
                 } else if (res.status >= 500) {
                     SyncHealth.recordError(`HTTP ${res.status}`);
                 } else if ((res.status === 401 || res.status === 403) && sessionStorage.getItem('auth_token')) {
-                    const isAuth = url.includes('/api/login') || url.includes('/api/auth/') || url.includes('/api/logout');
+                    const isAuth = url.includes('/api/login') || url.includes('/api/auth/') || url.includes('/api/logout') || url.includes('/api/arb/auth/step-up');
                     const isOptional = url.includes('/api/scanner/review/') || url.includes('/api/agent/');
                     if (!isAuth && !isOptional && window.monitor?.isLoggedIn) {
                         // Let caller inspect response first; if session is genuinely expired and still logged in on microtask, sync state
                         const authHeader = (init?.headers && (init.headers.Authorization || init.headers.authorization || (init.headers instanceof Headers ? init.headers.get('Authorization') : ''))) || '';
                         if (authHeader) {
-                            queueMicrotask(() => {
-                                if (window.monitor?.isLoggedIn && res.status === 401) {
-                                    window.monitor.clearAuthSession('会话已失效，请重新登录', 'error');
-                                }
-                            });
+                            const isArbRoute = url.includes('/api/arb/');
+                            if (isArbRoute && res.status === 401) {
+                                // Isolated step-up auth failures on /api/arb/* return 401 with code=step_up_auth_failed; never kick out main dashboard session!
+                                res.clone().json().then((body) => {
+                                    const code = String(body?.code || '');
+                                    if (code === 'step_up_auth_failed' || code.startsWith('ipc_')) return;
+                                    if (window.monitor?.isLoggedIn) {
+                                        window.monitor.clearAuthSession('会话已失效，请重新登录', 'error');
+                                    }
+                                }).catch(() => {});
+                            } else {
+                                queueMicrotask(() => {
+                                    if (window.monitor?.isLoggedIn && res.status === 401) {
+                                        window.monitor.clearAuthSession('会话已失效，请重新登录', 'error');
+                                    }
+                                });
+                            }
                         }
                     }
                 }
@@ -516,7 +535,8 @@
             activeKeys.add(key);
             explicitGuardDepth += 1;
 
-            const scope = opts.scope === 'global' || !opts.targetEl ? 'global' : 'local';
+            const useOverlay = opts.overlay !== false;
+            const scope = !useOverlay ? 'none' : (opts.scope === 'global' || !opts.targetEl ? 'global' : 'local');
             const label = String(opts.label || '正在提交，请稍候...');
             const slowHint = String(opts.slowHint || '交易所/服务响应较慢，请勿重复提交或刷新页面');
             const btn = opts.button instanceof HTMLElement ? opts.button : null;
@@ -530,24 +550,24 @@
             let localMask = null;
             if (scope === 'global') {
                 Overlay.show(label);
-            } else {
+            } else if (scope === 'local') {
                 localMask = attachLocalMask(opts.targetEl, label);
             }
 
-            const slowTimer = setTimeout(() => {
+            const slowTimer = useOverlay ? setTimeout(() => {
                 if (scope === 'global') {
                     const t = (k) => (window.QuantI18n ? window.QuantI18n.t(k) : k);
                     Overlay.updateMessage(`${t(label)} (${t(slowHint)})`);
                 } else if (localMask) {
                     localMask.setSlowHint(slowHint);
                 }
-            }, Number(opts.slowThresholdMs || 6500));
+            }, Number(opts.slowThresholdMs || 6500)) : null;
 
             try {
                 const value = await task();
                 return { skipped: false, value };
             } finally {
-                clearTimeout(slowTimer);
+                if (slowTimer) clearTimeout(slowTimer);
                 if (scope === 'global') {
                     Overlay.hide();
                 } else if (localMask) {
