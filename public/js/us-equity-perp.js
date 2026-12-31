@@ -1026,6 +1026,22 @@
 		);
 	}
 
+	function dashboardRestingOrders(data) {
+		return (data.restingOrders || []).filter((o) =>
+			["open", "preparing", "uncertain"].includes(o.status),
+		);
+	}
+
+	function syncDashboardCounts() {
+		const data = state.status;
+		const countsEl = el("dash-equity-counts");
+		if (!data?.success || !countsEl) return;
+		const simulated = (data.settings?.executionMode || "dry_run") === "dry_run";
+		const count = simulated ? (data.state?.positions || []).length : window.monitor?.dashboardPositions?.equity.length;
+		const counts = `${count ?? "--"} / ${dashboardRestingOrders(data).length}`;
+		if (countsEl.textContent !== counts) countsEl.textContent = counts;
+	}
+
 	function renderDashboardSummary() {
 		const box = el("dash-equity-summary");
 		if (!box) return;
@@ -1039,10 +1055,6 @@
 		const session = data.session || {};
 		const risk = data.riskSummary || {};
 		const mode = settings.executionMode || "dry_run";
-		const positions = data.state?.positions || [];
-		const resting = (data.restingOrders || []).filter((o) =>
-			["open", "preparing", "uncertain"].includes(o.status),
-		);
 
 		const modePill = el("dash-equity-mode-pill");
 		if (modePill) {
@@ -1054,10 +1066,7 @@
 			sessBadge.dataset.session = session.session || "closed";
 			sessBadge.textContent = sessionLabel(session.session, session.label);
 		}
-		const countsEl = el("dash-equity-counts");
-		if (countsEl) {
-			countsEl.textContent = `${positions.length} / ${resting.length}`;
-		}
+		syncDashboardCounts();
 		const budgetEl = el("dash-equity-budget");
 		if (budgetEl) {
 			budgetEl.textContent = `$${fmtNum(risk.usedMarginUsdt || 0, 1)} / $${fmtNum(risk.budgetUsdt ?? settings.budgetUsdt ?? 0, 0)}`;
@@ -1075,7 +1084,12 @@
 		}
 
 		const itemsEl = el("dash-equity-items");
-		if (itemsEl) {
+		// 实际账户明细由首页统一展示，独立模拟仓位仅保留在带模式标识的美股卡片中。
+		if (itemsEl && mode !== "dry_run") {
+			itemsEl.replaceChildren();
+		} else if (itemsEl) {
+			const positions = data.state?.positions || [];
+			const resting = dashboardRestingOrders(data);
 			const rows = [];
 			for (const p of positions.slice(0, 2)) {
 				const pnl = Number(p.unrealizedPnl || 0);
@@ -1170,7 +1184,9 @@
 
 		const kvBox = panel.querySelector(".dash-equity-decision-kv");
 		if (kvBox) {
-			kvBox.hidden = !plan.select;
+			// 独立平仓或挂单到期也有回执，无开仓计划时仅收起入场指标。
+			kvBox.hidden = !plan.select && !latest.actions?.length;
+			kvBox.classList.toggle("receipt-only", !plan.select);
 		}
 
 		const targetEl = el("dash-equity-dec-target");
@@ -1201,8 +1217,11 @@
 					cancel_limit: "撤销挂单",
 					protection: "保护同步",
 				};
-				receiptEl.textContent = latest.actions.length>1 ? cycleStatusLabel(latest.status) + " · " + latest.actions.length :
-                    t(typeMap[firstAct.type] || firstAct.type)+" · "+(window.tradeReceiptLabel(firstAct.state,firstAct.source) || t(firstAct.success?"成功":"失败"));
+				receiptEl.textContent = latest.actions.length > 1
+					? cycleStatusLabel(latest.status) + " · " + latest.actions.length
+					: [!plan.select && firstAct.symbol, t(typeMap[firstAct.type] || firstAct.type),
+						window.tradeReceiptLabel(firstAct.state, firstAct.source) || t(firstAct.success ? "成功" : "失败")]
+						.filter(Boolean).join(" · ");
 			}
 		}
 		window.QuantI18n?.apply?.(panel);
@@ -3264,6 +3283,7 @@
 
 	window.UsEquityPerp = {
 		load,
+		syncDashboardCounts,
 		loadAuditView,
 		refresh: (opts = {}) => load({ force: true, ...opts }),
 		setTab,

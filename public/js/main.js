@@ -210,9 +210,13 @@ class TradingMonitor {
         return fixed === "0" ? quantity.toPrecision(4) : fixed;
     }
 
+    isUsEquityPosition(pos) {
+        return pos?.assetClass === 'us_equity' || pos?.source === 'us_equity' || pos?.riskProfile === 'us_equity';
+    }
+
     // 中文注释：把后端逻辑仓位档案转成前端可读标签，避免多周期仓位只显示同一个币种。
     formatPositionProfile(pos) {
-        if (pos?.assetClass === 'us_equity' || pos?.source === 'us_equity' || pos?.riskProfile === 'us_equity') {
+        if (this.isUsEquityPosition(pos)) {
             return '美股永续';
         }
         const horizonMap = {
@@ -248,7 +252,7 @@ class TradingMonitor {
 
     // 中文注释：持仓表合约列使用单字档案标识，悬停查看完整档案。
     formatPositionProfileBadge(pos) {
-        if (pos?.assetClass === 'us_equity' || pos?.source === 'us_equity' || pos?.riskProfile === 'us_equity') {
+        if (this.isUsEquityPosition(pos)) {
             return { text: '美股', className: 'equity' };
         }
         const horizonKey = String(pos?.timeHorizon || pos?.time_horizon || 'medium_term');
@@ -1312,7 +1316,7 @@ class TradingMonitor {
         if (Array.isArray(this._portfolioPositions)) {
             const matchPos = this._portfolioPositions.find(
                 (p) => this.normalizeChartSymbol(p.symbol) === base &&
-                    (p.assetClass === 'us_equity' || p.source === 'us_equity' || p.riskProfile === 'us_equity'),
+                    this.isUsEquityPosition(p),
             );
             if (matchPos) return true;
         }
@@ -2047,7 +2051,7 @@ class TradingMonitor {
         const filteredList = assetFilter === 'all'
             ? (positions || [])
             : (positions || []).filter((pos) => {
-                const isEq = pos?.assetClass === 'us_equity' || pos?.source === 'us_equity' || pos?.riskProfile === 'us_equity';
+                const isEq = this.isUsEquityPosition(pos);
                 return assetFilter === 'us_equity' ? isEq : !isEq;
             });
         const selection = t => position ? [
@@ -3490,93 +3494,116 @@ class TradingMonitor {
         }
     }
 
+    resetDashboardPositions(message) {
+        this.dashboardPositions = null;
+        for (const id of ['dash-position-count', 'dash-position-margin', 'dash-position-pnl',
+            'dash-tab-count-all', 'dash-tab-count-crypto', 'dash-tab-count-equity']) this.setTxt(id, '--');
+        document.getElementById('dash-position-pnl')?.style.removeProperty('color');
+        QuantI18n.bind(document.getElementById('overview-pnl-caption'), '当前未平仓');
+        const stale = document.getElementById('dash-positions-stale');
+        if (stale) stale.hidden = true;
+        const list = document.getElementById('dash-position-list');
+        if (list) {
+            const empty = document.createElement('div');
+            empty.className = 'dashboard-empty';
+            QuantI18n.bind(empty, message);
+            list._dashPosMarkup = null;
+            list.replaceChildren(empty);
+        }
+        window.UsEquityPerp?.syncDashboardCounts?.();
+    }
+
     async loadDashboardPositionsSummary() {
+        const stale = document.getElementById('dash-positions-stale');
+        const data = await this.loadPositionsSnapshot().catch(() => null);
+        if (!this.isLoggedIn) return;
+        // 暂时取不到交易所快照时，接口也会返回空数组，不能据此清空持仓。
+        if (data?.stale || !Array.isArray(data?.positions)) {
+            if (!this.dashboardPositions) this.resetDashboardPositions('仓位摘要加载失败');
+            else if (stale) {
+                QuantI18n.bind(stale, '仓位摘要刷新失败，以下为上次成功快照。');
+                stale.hidden = false;
+            }
+            return;
+        }
+        // 统一持仓已含美股。按逻辑仓位分组，同标的的不同仓位不能按代码合并。
+        const all = data.positions.filter(pos => !this._recentlyClosedSymbols.has(this.posKey(pos.symbol, pos.side, pos.positionUid || pos.position_uid)));
+        const groups = { all, crypto: [], equity: [] };
+        for (const pos of all) groups[this.isUsEquityPosition(pos) ? 'equity' : 'crypto'].push(pos);
+        this.dashboardPositions = groups;
+        for (const [tab, rows] of Object.entries(groups)) this.setTxt('dash-tab-count-' + tab, String(rows.length));
+        QuantI18n.bind(document.getElementById('overview-pnl-caption'),
+            all.length ? '{count} 笔当前未平仓' : '当前未平仓', { count: all.length });
+        if (stale) stale.hidden = true;
+        this.renderDashboardPositionsSummary();
+        window.UsEquityPerp?.syncDashboardCounts?.();
+    }
+
+    renderDashboardPositionsSummary() {
+        const tab = window.DashboardOverview?.posTab || 'all';
+        const positions = this.dashboardPositions?.[tab];
+        if (!positions) return;
         const listEl = document.getElementById('dash-position-list');
-        try {
-            const data = await this.loadPositionsSnapshot();
-            if (!Array.isArray(data.positions)) throw new Error('仓位摘要响应无效');
-            const positions = data.positions.filter(pos => !this._recentlyClosedSymbols.has(this.posKey(pos.symbol, pos.side, pos.positionUid || pos.position_uid)));
-            const totalMargin = positions.reduce((sum, pos) => sum + (Number(pos.openValue) || 0), 0);
-            const totalPnl = positions.reduce((sum, pos) => sum + (Number(pos.unrealizedPnl) || 0), 0);
+        const totalMargin = positions.reduce((sum, pos) => sum + (Number(pos.openValue) || 0), 0);
+        const totalPnl = positions.reduce((sum, pos) => sum + (Number(pos.unrealizedPnl) || 0), 0);
 
-            this.setTxt('dash-position-count', String(positions.length));
-            this.setTxt('dash-position-margin', `$${totalMargin.toFixed(2)}`);
-            const pnlEl = document.getElementById('dash-position-pnl');
-            if (pnlEl) {
-                pnlEl.textContent = `${totalPnl >= 0 ? '+' : '-'}$${Math.abs(totalPnl).toFixed(2)}`;
-                pnlEl.style.color = totalPnl >= 0 ? 'var(--neon-green)' : 'var(--neon-red)';
-            }
+        this.setTxt('dash-position-count', String(positions.length));
+        this.setTxt('dash-position-margin', `$${totalMargin.toFixed(2)}`);
+        const pnlEl = document.getElementById('dash-position-pnl');
+        if (pnlEl) {
+            pnlEl.textContent = `${totalPnl >= 0 ? '+' : '-'}$${Math.abs(totalPnl).toFixed(2)}`;
+            pnlEl.style.color = totalPnl >= 0 ? 'var(--neon-green)' : 'var(--neon-red)';
+        }
 
-            if (!listEl) return;
-            if (positions.length === 0) {
-                const empty = document.createElement('div');
-                empty.className = 'dashboard-empty';
-                QuantI18n.bind(empty, '暂无活动仓位');
-                listEl.replaceChildren(empty);
-                listEl._dashPosMarkup = null;
-                return;
-            }
+        if (!listEl) return;
+        if (positions.length === 0) {
+            const empty = document.createElement('div');
+            empty.className = 'dashboard-empty';
+            QuantI18n.bind(empty, '暂无活动仓位');
+            listEl.replaceChildren(empty);
+            listEl._dashPosMarkup = null;
+            return;
+        }
 
-            const topPositions = [...positions]
-                .sort((a, b) => Math.abs(Number(b.unrealizedPnl) || 0) - Math.abs(Number(a.unrealizedPnl) || 0))
-                .slice(0, 3);
-            const remainCount = Math.max(0, positions.length - topPositions.length);
-            const rowsHtml = topPositions.map((pos) => {
-                const pnl = Number(pos.unrealizedPnl) || 0;
-                const pnlColor = pnl >= 0 ? 'var(--neon-green)' : 'var(--neon-red)';
-                const side = String(pos.side || '').toLowerCase();
-                const sideText = side === 'long' ? 'LONG' : side === 'short' ? 'SHORT' : side.toUpperCase();
-                const profileTitle = this.formatPositionProfile(pos);
-                const profileBadge = this.formatPositionProfileBadge(pos);
-                return `
-                    <div class="dashboard-position-row" data-dash-symbol="${this.escapeHtml(pos.symbol || '')}">
-                        <div class="dashboard-position-symbol" title="${this.escapeHtml(profileTitle)}">
-                            <span class="portfolio-symbol-line dashboard-position-symbol-line">
-                                <span class="dashboard-position-symbol-name">${this.escapeHtml(pos.symbol || '--')}</span>
-                                <span class="position-profile-mini ${this.escapeHtml(profileBadge.className)}" aria-label="${this.escapeHtml(profileTitle)}">${this.escapeHtml(profileBadge.text)}</span>
-                            </span>
-                        </div>
-                        <div class="dashboard-position-meta">
-                            <span class="dashboard-position-tags">
-                                <span class="tag ${side === 'long' ? 'long' : 'short'}">${this.escapeHtml(sideText || '--')}</span>
-                            </span>
-                            <span class="dashboard-position-notional">${Number(pos.leverage || 0)}x · $${Number(pos.openValue || 0).toFixed(0)}</span>
-                        </div>
-                        <div class="dashboard-position-pnl" style="color:${pnlColor}">${pnl >= 0 ? '+' : '-'}$${Math.abs(pnl).toFixed(2)}</div>
+        const topPositions = [...positions]
+            .sort((a, b) => Math.abs(Number(b.unrealizedPnl) || 0) - Math.abs(Number(a.unrealizedPnl) || 0))
+            .slice(0, 3);
+        const remainCount = Math.max(0, positions.length - topPositions.length);
+        const rowsHtml = topPositions.map((pos) => {
+            const pnl = Number(pos.unrealizedPnl) || 0;
+            const pnlColor = pnl >= 0 ? 'var(--neon-green)' : 'var(--neon-red)';
+            const side = String(pos.side || '').toLowerCase();
+            const sideText = side === 'long' ? 'LONG' : side === 'short' ? 'SHORT' : side.toUpperCase();
+            const profileTitle = this.formatPositionProfile(pos);
+            const profileBadge = this.formatPositionProfileBadge(pos);
+            return `
+                <div class="dashboard-position-row" data-dash-symbol="${this.escapeHtml(pos.symbol || '')}">
+                    <div class="dashboard-position-symbol" title="${this.escapeHtml(profileTitle)}">
+                        <span class="portfolio-symbol-line dashboard-position-symbol-line">
+                            <span class="dashboard-position-symbol-name">${this.escapeHtml(pos.symbol || '--')}</span>
+                            <span class="position-profile-mini ${this.escapeHtml(profileBadge.className)}" aria-label="${this.escapeHtml(profileTitle)}">${this.escapeHtml(profileBadge.text)}</span>
+                        </span>
                     </div>
-                `;
-            }).join('');
-            const moreHtml = remainCount > 0
-                ? `<div class="dashboard-position-more"><button type="button" class="cyber-btn btn-muted dashboard-position-more-btn" data-open-portfolio-all="1"></button></div>`
-                : '';
-            const nextMarkup = rowsHtml + moreHtml;
-            if (listEl._dashPosMarkup !== nextMarkup) {
-                listEl.innerHTML = nextMarkup;
-                listEl._dashPosMarkup = nextMarkup;
-            }
-            if (remainCount > 0) {
-                QuantI18n.bind(listEl.querySelector('[data-open-portfolio-all]'), '还有 {count} 个活动持仓 · 点击查看全部与管理', { count: remainCount });
-            }
-            this._hasLoadedDashPositions = true;
-        } catch (e) {
-            if (this._hasLoadedDashPositions && listEl) {
-                if (!listEl.querySelector('.dashboard-stale-note')) {
-                    const note = document.createElement('div');
-                    note.className = 'dashboard-stale-note';
-                    QuantI18n.bind(note, '仓位摘要刷新失败，以下为上次成功快照。');
-                    listEl.prepend(note);
-                }
-                return;
-            }
-            for (const id of ['dash-position-count', 'dash-position-margin', 'dash-position-pnl']) this.setTxt(id, '--');
-            document.getElementById('dash-position-pnl')?.style.removeProperty('color');
-            if (listEl) {
-                const empty = document.createElement('div');
-                empty.className = 'dashboard-empty';
-                QuantI18n.bind(empty, '仓位摘要加载失败');
-                listEl._dashPosMarkup = null;
-                listEl.replaceChildren(empty);
-            }
+                    <div class="dashboard-position-meta">
+                        <span class="dashboard-position-tags">
+                            <span class="tag ${side === 'long' ? 'long' : 'short'}">${this.escapeHtml(sideText || '--')}</span>
+                        </span>
+                        <span class="dashboard-position-notional">${Number(pos.leverage || 0)}x · $${Number(pos.openValue || 0).toFixed(0)}</span>
+                    </div>
+                    <div class="dashboard-position-pnl" style="color:${pnlColor}">${pnl >= 0 ? '+' : '-'}$${Math.abs(pnl).toFixed(2)}</div>
+                </div>
+            `;
+        }).join('');
+        const moreHtml = remainCount > 0
+            ? `<div class="dashboard-position-more"><button type="button" class="cyber-btn btn-muted dashboard-position-more-btn" data-open-portfolio-all="1"></button></div>`
+            : '';
+        const nextMarkup = rowsHtml + moreHtml;
+        if (listEl._dashPosMarkup !== nextMarkup) {
+            listEl.innerHTML = nextMarkup;
+            listEl._dashPosMarkup = nextMarkup;
+        }
+        if (remainCount > 0) {
+            QuantI18n.bind(listEl.querySelector('[data-open-portfolio-all]'), '还有 {count} 个活动持仓 · 点击查看全部与管理', { count: remainCount });
         }
     }
 
@@ -3615,7 +3642,7 @@ class TradingMonitor {
             const filtered = assetFilter === 'all'
                 ? allActive
                 : allActive.filter((pos) => {
-                    const isEq = pos?.assetClass === 'us_equity' || pos?.source === 'us_equity' || pos?.riskProfile === 'us_equity';
+                    const isEq = this.isUsEquityPosition(pos);
                     return assetFilter === 'us_equity' ? isEq : !isEq;
                 });
             const riskStates = {queued:'等待退出', closing:'退出中', reconciling:'成交待核对', blocked:'退出需核对'};
@@ -5045,6 +5072,7 @@ class TradingMonitor {
         this._loginFailCount = 0;
         this.isConfigEditable = false;
         this._requestCache.clear();
+        this.resetDashboardPositions('正在读取持仓…');
         this._decisionSession = (this._decisionSession || 0) + 1;
         this.latestDecisionLog = null;
         this.decisionsCache = [];

@@ -156,7 +156,8 @@ try {
             el.value=value;el.dispatchEvent(new Event('change',{bubbles:true}));
         },lang);
         const panel=page.locator('.sd-quality');
-        await page.waitForFunction(label=>document.querySelector('.sd-quality')?.innerText.includes(label),lang==='en-US'?'Cost coverage':'成本覆盖率');
+        await page.waitForFunction(label=>document.querySelector('.sd-quality')?.innerText.includes(label),
+            lang==='en-US'?'Estimated cost coverage at capture (not actual fees)':'采集时估算成本覆盖率（非实付）');
         assert.equal(await panel.locator('[data-scoring-version]').count(),2);
         assert.match(await panel.innerText(),lang==='en-US'?/Legacy/:/旧版/);
         assert.match(await panel.innerText(),/75.0%/);

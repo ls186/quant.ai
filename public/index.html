@@ -1,12 +1,12 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-asset-version="20261231-risk1">
+<html lang="zh-CN" data-asset-version="20261231-holdings1">
     <head>
         <meta charset="UTF-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, user-scalable=yes">
 
         <title>Quant.AI</title>
         <meta name="description" content="AI Driven Crypto Tactical Monitor">
-        <link rel="preload" as="script" href="/js/main.js?v=20261229-audit69b">
+        <link rel="preload" as="script" href="/js/main.js?v=20261231-holdings1">
 
         <link rel="stylesheet" href="/assets/fonts/fonts.css?v=20261209-woff2">
         <link rel="stylesheet" href="/css/main.css?v=20261225-polish2">
@@ -22,7 +22,7 @@
     <link rel="stylesheet" href="/css/quant-holdings.css?v=20261018-unified">
     <link rel="stylesheet" href="/css/trading-audit.css?v=20261221-v31">
     <link rel="stylesheet" href="/css/ai-efficiency.css?v=20261213-modules">
-    <link rel="stylesheet" href="/css/dashboard-overview.css?v=20261220-align1">
+    <link rel="stylesheet" href="/css/dashboard-overview.css?v=20261231-holdings1">
     <link rel="stylesheet" href="/css/operational-review.css?v=20261223-ledger6">
     <link rel="stylesheet" href="/css/module-theme.css?v=20261214-mobile1">
     <link rel="stylesheet" href="/css/ui-polish.css?v=20261225-polish4">
@@ -374,14 +374,15 @@
                                 <button type="button" class="overview-pill-tab" role="tab" aria-selected="false" data-pos-tab="orders"><span data-i18n>挂单</span><span class="overview-tab-count" id="dash-tab-count-orders">0</span></button>
                             </div>
 
-                            <div class="positions-summary-grid">
+                            <div class="positions-summary-grid" id="dash-positions-summary">
                                 <div class="metric-tile"><span class="stat-label" data-i18n>持仓数</span><span class="stat-val" id="dash-position-count">--</span></div>
                                 <div class="metric-tile"><span class="stat-label" data-i18n>保证金</span><span class="stat-val" id="dash-position-margin">--</span></div>
                                 <div class="metric-tile"><span class="stat-label" data-i18n>浮盈亏</span><span class="stat-val" id="dash-position-pnl">--</span></div>
                             </div>
 
                             <div class="overview-positions-body custom-scroll">
-                                <div id="dash-sec-crypto">
+                                <div id="dash-sec-positions">
+                                    <div class="dashboard-stale-note" id="dash-positions-stale" hidden></div>
                                     <div class="dashboard-position-list" id="dash-position-list">
                                         <div class="dashboard-empty" data-i18n>正在读取持仓…</div>
                                     </div>
@@ -636,7 +637,7 @@
                                             <div class="dash-equity-decision-kv">
                                                 <div><span data-i18n>目标标的</span><strong id="dash-equity-dec-target" translate="no">--</strong></div>
                                                 <div><span data-i18n>止损 / 止盈</span><strong id="dash-equity-dec-sltp" translate="no">--</strong></div>
-                                                <div><span data-i18n>本轮回执</span><strong id="dash-equity-dec-receipt">--</strong></div>
+                                                <div class="dash-equity-receipt"><span data-i18n>本轮回执</span><strong id="dash-equity-dec-receipt" translate="no">--</strong></div>
                                             </div>
                                             <button type="button" class="cyber-btn dash-equity-dec-btn" id="dash-open-us-equity-decision" data-i18n>查看美股决策详情</button>
                                         </div>
@@ -938,7 +939,7 @@
                 </div>
 
                 <!-- TAB: REALTIME MARKET BOARDS & AI PORTFOLIO -->
-                <div id="tab-boards" class="main-tab-pane" data-board-style="/css/market-boards.css?v=20261231-boards8" data-board-script="/js/market-boards.js?v=20261231-boards8">
+                <div id="tab-boards" class="main-tab-pane" data-board-style="/css/market-boards.css?v=20261231-holdings1" data-board-script="/js/market-boards.js?v=20261231-holdings1">
                     <div id="mb-load-error" role="alert" hidden>
                         <button type="button" class="cyber-btn" id="mb-load-retry" data-readonly-exempt="1" data-i18n>榜单资源加载失败，点击重试</button>
                     </div>
@@ -5360,8 +5361,8 @@
     <script src="/js/portfolio-monitor.js?v=20261229-audit69"></script>
     <script src="/js/advanced-settings.js?v=20261221-ui4"></script>
     <script src="/js/config-help.js?v=20261221-forward2"></script>
-    <script src="/js/main.js?v=20261229-audit69b"></script>
-    <script src="/js/us-equity-perp.js?v=20261231-risk1"></script>
+    <script src="/js/main.js?v=20261231-holdings1"></script>
+    <script src="/js/us-equity-perp.js?v=20261231-holdings1"></script>
     <script src="/js/scanner-connection-settings.js?v=20261208-ui-optimization"></script>
     <script src="/js/account-halt-recovery.js?v=20261214-portfolio-audit2"></script>
     <script src="/js/quant-holdings.js?v=20261213-modules"></script>
@@ -5376,7 +5377,7 @@
     <script src="/js/scanner-lab.js?v=20261219-gov2"></script>
     <script src="/js/capital-scaling.js?v=20261214-portfolio-audit2"></script>
     <script src="/js/config-quick-copilot.js?v=20261225-polish1"></script>
-    <script src="/js/dashboard-overview.js?v=20261222-openorders1"></script>
+    <script src="/js/dashboard-overview.js?v=20261231-holdings1"></script>
     <script src="/js/ai-decision-workbench.js?v=20261229-audit69"></script>
     <script src="/js/position-ops-drawer.js?v=20261221-native1"></script>
     <script src="/js/manual-open-drawer.js?v=20261225-polish1"></script>
