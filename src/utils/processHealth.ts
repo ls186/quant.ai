@@ -13,6 +13,8 @@ export class EventLoopWindow {
 	private count = 0;
 	private peak = 0;
 	private peakAt: string | null = null;
+	private longGapCount = 0;
+	private readonly recentLongGaps: { at: string; gapMs: number }[] = [];
 
 	constructor(private previous: number) {}
 
@@ -23,6 +25,11 @@ export class EventLoopWindow {
 		this.gaps[this.next] = gap;
 		this.next = (this.next + 1) % this.times.length;
 		this.count = Math.min(this.count + 1, this.times.length);
+		if (gap >= 1000) {
+			this.longGapCount++;
+			this.recentLongGaps.push({ at: new Date(wallTime).toISOString(), gapMs: round(gap) });
+			if (this.recentLongGaps.length > 8) this.recentLongGaps.shift();
+		}
 		if (gap > this.peak) {
 			this.peak = gap;
 			this.peakAt = new Date(wallTime).toISOString();
@@ -47,6 +54,8 @@ export class EventLoopWindow {
 			meanMs: round(values.reduce((sum, x) => sum + x, 0) / (values.length || 1)),
 			maxMs: pct(1), p50Ms: pct(.5), p95Ms: pct(.95), p99Ms: pct(.99),
 			lifetimeMaxMs: round(this.peak), lifetimePeakAt: this.peakAt,
+			longGapCount: this.longGapCount,
+			recentLongGaps: this.recentLongGaps.map(item => ({ ...item })),
 		};
 	}
 }

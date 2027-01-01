@@ -448,6 +448,7 @@
           seconds: tel.elWindowSeconds, p95: Number(tel.elP95Ms).toFixed(1),
           peak: Math.round(tel.elMaxMs), rss: Math.round(tel.rssMb),
         })
+        : check.id === 'safety_mode' ? QuantUI.accountHaltLabel(check.message, t) || check.message
         : check.id === 'event_loop_health' ? t(check.message) : check.message;
       row.append(th, status, make('td', message), recoveryCell);
       return row;

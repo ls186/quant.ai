@@ -39,6 +39,7 @@ import {
 	registerCrossRowSelection,
 	registerPreparedSelection,
 	registerSingleRowSelection,
+	singleSelectionSummary,
 } from "./selectionStore";
 import type {
 	BoardCategory,
@@ -1245,20 +1246,9 @@ export async function resolveBoardSelections(
 		}
 
 		singleRows.set(record.selectionId, { ...row, candidateKey: record.candidateKey, selectionId: record.selectionId });
-		const currentSummary: SelectionSnapshotSummary = {
-			symbol: row.symbol,
-			scope: row.exchange,
-			board: record.board,
-			assetClass: row.assetClass,
-			exchange: row.exchange,
-			price: row.price,
-			fundingRate: row.fundingRate,
-			fundingAnnualizedPct: row.fundingAnnualizedPct,
-			quoteVolume24h: row.quoteVolume24h,
-			spreadBps: row.spreadBps,
-			observedAt: row.observedAt,
-		};
+		const currentSummary = singleSelectionSummary(row, record.board);
 		const unchanged =
+			currentSummary.oiAt === record.summary.oiAt &&
 			row.observedAt === record.summary.observedAt &&
 			row.price === record.summary.price &&
 			row.fundingRate === record.summary.fundingRate;

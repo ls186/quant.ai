@@ -15,16 +15,20 @@ import {
 	createExchangeClientForExecutionMode,
 } from "./exchangeClient";
 import { addOrderQuantities, alignOrderPrice, assertOrderQuantity, contractNumber, floorOrderQuantity, meetsMinimumNotional, parseFilledOrder, protectedIocPrice, readContractQuantityRules, subtractOrderQuantity } from "../utils/orderUtils";
-import { assertQuantEnvironment, quantEnvironment, type QuantEnvironment } from "../quant/environment";
+import { assertQuantEnvironment, checkExecutionOwner, quantEnvironment, type QuantEnvironment } from "../quant/environment";
+import { isTokenizedStockModuleEnabled } from "../config/tokenizedStockModule";
+import { getExchangeCapabilities } from "./exchangeCapabilities";
+import { equityRestingTimings } from "./equityRestingTimings";
 import { assertQuantLeverage, assertQuantLeverageConfirmation } from "../quant/leverage";
 import { calculateCloseSizePlan } from "../utils/closeSizePlan";
 import { validateExchangePositions } from "../utils/positionStateUtils";
-import { tryAcquireTradeExecution } from "../utils/tradeExecutionLock";
+import { captureTradeExecutionState, isPositionSnapshotCurrent, tryAcquirePositionReconciliation, tryAcquireTradeExecution } from "../utils/tradeExecutionLock";
 import { assertRuntimeConfigSnapshot, getRuntimeString, getRuntimeStringUncached, withRuntimeConfigSnapshot } from "../utils/runtimeConfig";
 import { latchAccountHalt, assertAccountRiskIncreaseAllowed, effectiveAccountSafetyMode, getAccountHalt, inspectAndApplyAccountSafety, isFreshVerifiedLiveAccountRisk, isVerifiedAccountDrawdownBlocked, type AccountSafetyInput, type LiveAccountRisk } from "./accountSafety";
 import { evaluateCurrentEventRisk } from "./eventRiskOverlay";
 import { acquireAdmission, type Admission } from "../portfolio/admission";
 import { OrderNotSubmittedError } from "./orderSubmissionError";
+import { ProtectiveStopAlreadyExistsError, ProtectiveStopPositionMissingError, ProtectiveStopTriggerCrossedError } from "./protectiveStopConflict";
 import type { ExecutionFill, ExecutionFillRange } from "./executionFills";
 import { assertPendingOrdersReduceOnly, type PendingOrderRisk } from "./pendingOrderRisk";
 import { protectiveStopMatches, type ProtectiveStopDetails } from "./protectiveStopDetails";
@@ -230,6 +234,7 @@ export type ExecutionClient = {
 		clientOrderId?: string,
 	) => Promise<string>;
 	getProtectiveStop?: (contract: string, orderId: string) => Promise<ProtectiveStopDetails | null>;
+	getProtectiveStopByClientId?: (contract: string, clientOrderId: string) => Promise<ProtectiveStopDetails | null>;
 	findProtectiveStop?: (contract: string, side: "long" | "short") => Promise<ProtectiveStopDetails | null>;
 	cancelProtectiveStop?: (contract: string, orderId: string) => Promise<unknown>;
 	placeNativeTakeProfit?: (contract: string, side: "long" | "short", triggerPrice: number, clientOrderId?: string) => Promise<string>;
@@ -978,6 +983,14 @@ async function getActiveRestingOrdersInternal(symbol?: string): Promise<Tokenize
 	return (result.rows as unknown as Record<string, unknown>[]).map(toRestingOrder);
 }
 
+async function readActiveRestingOrder(id: string) {
+	const row = (await dbClient.execute({
+		sql: "SELECT * FROM tokenized_stock_resting_orders WHERE id=? AND status IN ('preparing','uncertain','open')",
+		args: [id],
+	})).rows[0];
+	return row ? toRestingOrder(row) : null;
+}
+
 export async function listTokenizedStockRestingOrders(options: {
 	activeOnly?: boolean;
 	symbol?: string;
@@ -1602,11 +1615,17 @@ async function readKnownCryptoRestingOrderIds(environmentId: string): Promise<Se
   return ids;
 }
 
+type StopSubmission = { clientId: string; price: number; id?: string };
+
 async function attachVerifiedNativeStop(
   client: ExecutionClient,
   position: TokenizedStockContractPosition,
   contractInfo: Record<string, unknown> | undefined,
-  options?: { allowProfitLock?: boolean; markPrice?: number },
+  options?: {
+    allowProfitLock?: boolean;
+    markPrice?: number;
+    onSubmitted?: (stop: StopSubmission) => void;
+  },
 ): Promise<string | null> {
   const stopPriceRaw = Number(position.stopLoss || 0);
   if (!(stopPriceRaw > 0) || typeof client.placeProtectiveStop !== "function") return null;
@@ -1626,14 +1645,20 @@ async function attachVerifiedNativeStop(
     throw new Error(`空头原生止损价 ${stopPrice} 不得低于或等于参考价 ${refCheckPrice}`);
   }
   const clientOrderId = `eqsl-${position.positionId.replace(/[^a-zA-Z0-9]/g, "").slice(0, 20)}-${Date.now().toString(36)}`;
-  let placed: string;
+  const submit = async (clientId: string) => {
+    let id: string | undefined;
+    try {
+      id = String(await client.placeProtectiveStop!(position.contract, position.side, stopPrice, clientId) || "").trim();
+      if (!id) throw new Error("交易所未返回原生止损订单号");
+      return id;
+    } finally {
+      // Retain the exact attempt even if the acknowledgement is lost.
+      options?.onSubmitted?.({ clientId, price: stopPrice, id });
+    }
+  };
+  let orderId: string;
   try {
-    placed = await client.placeProtectiveStop(
-      position.contract,
-      position.side,
-      stopPrice,
-      clientOrderId,
-    );
+    orderId = await submit(clientOrderId);
   } catch (err) {
     const errText = message(err);
     const isDuplicateCloseStop =
@@ -1647,12 +1672,7 @@ async function attachVerifiedNativeStop(
       if (stale?.id) {
         await client.cancelProtectiveStop(position.contract, stale.id);
         const retryClientId = `eqsl-${position.positionId.replace(/[^a-zA-Z0-9]/g, "").slice(0, 18)}r-${Date.now().toString(36)}`;
-        placed = await client.placeProtectiveStop(
-          position.contract,
-          position.side,
-          stopPrice,
-          retryClientId,
-        );
+        orderId = await submit(retryClientId);
       } else {
         throw err;
       }
@@ -1660,11 +1680,10 @@ async function attachVerifiedNativeStop(
       throw err;
     }
   }
-  const orderId = String(placed || "").trim();
-  if (!orderId) throw new Error("交易所未返回原生止损订单号");
   if (typeof client.getProtectiveStop === "function") {
     const verified = await client.getProtectiveStop(position.contract, orderId).catch(() => null);
-    if (!verified || !protectiveStopMatches(verified, { contract: position.contract, side: position.side, price: stopPrice }, Date.now())) {
+    if (!verified || verified.id !== orderId || verified.unresolvedTrigger || verified.execution ||
+        !protectiveStopMatches(verified, { contract: position.contract, side: position.side, price: stopPrice }, Date.now())) {
       throw new Error(`原生止损单 ${orderId} 核验未通过`);
     }
   }
@@ -2074,6 +2093,17 @@ export async function executeTokenizedStockContractClose(
   input: TokenizedStockContractCloseInput,
   options: { client?: ExecutionClient; recheckHalt?: () => Promise<void> } = {},
 ): Promise<TokenizedStockContractCloseResult> {
+  return closeTokenizedPosition(input, options);
+}
+
+// Only the internal resting-fill handler may already own the symbol lock.
+// Never accept a lock bypass from an API request or release the outer lock
+// before the reduce-only receipt has been reconciled.
+async function closeTokenizedPosition(
+  input: TokenizedStockContractCloseInput,
+  options: { client?: ExecutionClient; recheckHalt?: () => Promise<void> },
+  lockedFill?: TokenizedStockContractPosition,
+): Promise<TokenizedStockContractCloseResult> {
   await ensureStorage();
   const percent = input.percent ?? 100;
   const identity = JSON.stringify([input.positionId, percent]);
@@ -2084,8 +2114,10 @@ export async function executeTokenizedStockContractClose(
   try {
     if (!Number.isFinite(percent) || percent <= 0 || percent > 100) throw new Error("平仓比例必须大于 0 且不超过 100");
     if (!initial) throw new Error("未找到可平仓的美股代币合约持仓");
-    release = tryAcquireTradeExecution(initial.contract, false);
-    if (!release) throw new Error("该合约操作正在执行");
+    if (!lockedFill) {
+      release = tryAcquireTradeExecution(initial.contract, false);
+      if (!release) throw new Error("该合约操作正在执行");
+    }
     if (existing) return { success: true, duplicate: true, dryRun: false, message: "返回已核对的平仓结果",
       ...(await readRealOrderResult(existing, "close", identity, options.client)) };
     const duplicate = input.idempotencyKey ? await loadTokenizedTrade(dbClient, input.idempotencyKey, "idempotency_key") : undefined;
@@ -2101,6 +2133,12 @@ export async function executeTokenizedStockContractClose(
     }
     const position = await loadTokenizedPosition(dbClient, input.positionId);
     if (!position || position.status !== "OPEN") throw new Error("未找到可平仓的美股代币合约持仓");
+    if (lockedFill && (position.positionId !== lockedFill.positionId || position.contract !== lockedFill.contract ||
+        position.side !== lockedFill.side || position.quantity !== lockedFill.quantity ||
+        position.idempotencyKey !== lockedFill.idempotencyKey ||
+        position.metadata?.executionEnvironment !== lockedFill.metadata?.executionEnvironment ||
+        position.metadata?.executionMode !== lockedFill.metadata?.executionMode))
+      throw new Error("挂单成交后持仓已变化，紧急平仓待核验");
     const context: TokenizedOrderContext = { identity, position, percent, multiplier: Number(position.metadata?.quantoMultiplier),
       source: input.source || "tokenized_stock_contract", llmDecisionId: input.llmDecisionId };
     if (position.metadata?.executionMode === "dry_run") {
@@ -2273,8 +2311,10 @@ async function syncTokenizedStockPositionProtectionsImpl(options: {
 	const nowMs = options.nowMs ?? Date.now();
 	const settings = await getTokenizedStockContractSettings();
 	const session = classifyTokenizedStockSession(new Date(nowMs));
+	const executionSnapshot = captureTradeExecutionState();
 	const positions = await getOpenPositions();
 	const actions: TokenizedStockProtectionAction[] = [];
+	const restingKeys = new Set<string>();
 	const clients = new Map<string, ExecutionClient>();
 	const exchangePositionsCache = new Map<string, any[] | null>();
 
@@ -2297,6 +2337,14 @@ async function syncTokenizedStockPositionProtectionsImpl(options: {
 					const envId = quantEnvironment().id;
 					const ownership = await readTokenizedStockExecutionOwnership(dbClient, envId).catch(() => null);
 					const pendingContracts = new Set((ownership?.pending || []).map((o) => String(o.contract).toUpperCase()));
+					// Market intents and resting entries have separate ledgers. The
+					// exchange position can appear before its GTX fill is settled.
+					const resting = await dbClient.execute({
+						sql: `SELECT contract,side FROM tokenized_stock_resting_orders
+						      WHERE environment=? AND execution_mode<>'dry_run' AND status IN ('preparing','uncertain','open')`,
+						args: [envId],
+					});
+					for (const row of resting.rows) restingKeys.add(`${row.contract}:${row.side}`);
 					const localOpenKeys = new Set(
 						positions.map((p) => `${p.contract.toUpperCase()}:${p.side}`),
 					);
@@ -2311,7 +2359,8 @@ async function syncTokenizedStockPositionProtectionsImpl(options: {
 						const exSide: TokenizedStockContractSide =
 							rawSide === "short" ? "short" : rawSide === "long" ? "long" : Number(exRow.size) < 0 ? "short" : "long";
 						const key = `${ref.contract.toUpperCase()}:${exSide}`;
-						if (localOpenKeys.has(key) || pendingContracts.has(ref.contract.toUpperCase())) continue;
+						if (!ownership || localOpenKeys.has(key) || pendingContracts.has(ref.contract.toUpperCase()) ||
+							restingKeys.has(key) || !isPositionSnapshotCurrent(ref.contract, executionSnapshot)) continue;
 
 						const entryPrice = safeNumber(exRow.entryPrice ?? exRow.entry_price ?? exRow.avgEntryPrice, 0);
 						const markPrice = safeNumber(exRow.markPrice ?? exRow.mark_price ?? exRow.currentPrice, entryPrice);
@@ -2390,16 +2439,29 @@ async function syncTokenizedStockPositionProtectionsImpl(options: {
 							},
 						};
 
+						// Do not hold the database writer across an exchange history request.
+						const rawFills = await scanClient.getExecutionFills?.(ref.contract, {
+							startTime: nowMs - 24 * 3_600_000, endTime: nowMs + 60_000,
+						}).catch(() => []);
 						const tx = await dbClient.transaction("write");
 						try {
+							const claimed = await tx.execute({
+								sql: `SELECT 1 FROM tokenized_stock_contract_positions
+								      WHERE status='OPEN' AND contract=? AND side=?
+								      UNION ALL SELECT 1 FROM tokenized_stock_resting_orders
+								      WHERE environment=? AND contract=? AND side=? AND execution_mode<>'dry_run'
+								      AND status IN ('preparing','uncertain','open') LIMIT 1`,
+								args: [ref.contract, exSide, envId, ref.contract, exSide],
+							});
+							if (claimed.rows.length || envId !== quantEnvironment().id || !isPositionSnapshotCurrent(ref.contract, executionSnapshot)) {
+								await tx.commit();
+								continue;
+							}
 							await insertTokenizedPosition(tx, newPosition);
 							let recordedOpenFills = 0;
-							if (typeof scanClient.getExecutionFills === "function") {
+							if (Array.isArray(rawFills)) {
 								const openSide = exSide === "long" ? "buy" : "sell";
-								const rawFills = await scanClient
-									.getExecutionFills(ref.contract, { startTime: nowMs - 24 * 3_600_000, endTime: nowMs + 60_000 })
-									.catch(() => []);
-								const openFills = (Array.isArray(rawFills) ? rawFills : []).filter(
+								const openFills = rawFills.filter(
 									(f: any) => String(f?.side || "").toLowerCase() === openSide && Number(f?.quantity) > 0,
 								);
 								const byOrder = new Map<string, any[]>();
@@ -2481,7 +2543,8 @@ async function syncTokenizedStockPositionProtectionsImpl(options: {
 			const recordedMode = String(position.metadata?.executionMode || "dry_run");
 			const executionMode =
 				recordedMode === "testnet" || recordedMode === "live" ? recordedMode : "dry_run";
-			if (executionMode !== "dry_run" && pendingOrderContracts.has(position.contract.toUpperCase())) {
+			if (executionMode !== "dry_run" && (pendingOrderContracts.has(position.contract.toUpperCase()) ||
+				!isPositionSnapshotCurrent(position.contract, executionSnapshot))) {
 				continue;
 			}
 			let client = options.client || clients.get(executionMode);
@@ -2701,6 +2764,8 @@ async function syncTokenizedStockPositionProtectionsImpl(options: {
 					const exEntry = safeNumber(exRow?.entryPrice ?? exRow?.entry_price ?? exRow?.avgEntryPrice, position.entryPrice);
 					const exLev = Math.max(1, Number.parseInt(String(exRow?.leverage || position.leverage || "1"), 10) || position.leverage);
 					const sizeChanged = Math.abs(exSize - position.quantity) > 1e-8;
+					if (!isPositionSnapshotCurrent(position.contract, executionSnapshot) ||
+						(sizeChanged && exSize > position.quantity && restingKeys.has(`${position.contract}:${position.side}`))) continue;
 					const entryChanged = exEntry > 0 && Math.abs(exEntry - position.entryPrice) > Math.max(1e-6, position.entryPrice * 0.0002);
 					if (sizeChanged || entryChanged || exLev !== position.leverage) {
 						const prevQty = position.quantity;
@@ -3077,6 +3142,7 @@ async function syncTokenizedStockPositionProtectionsImpl(options: {
 
 			// 2. Real mode: ensure Binance native protective stop is alive
 			if (executionMode !== "dry_run" && position.stopLoss && typeof client.placeProtectiveStop === "function") {
+				if (!isPositionSnapshotCurrent(position.contract, executionSnapshot)) continue;
 				let stopAlive = false;
 				if (position.nativeStopOrderId && typeof client.getProtectiveStop === "function") {
 					const verified = await client
@@ -3254,13 +3320,99 @@ function isBenignRestingCancelError(error: unknown): boolean {
 	);
 }
 
+// A stop can outlive the position if placement succeeded but verification failed.
+// Only the exact acknowledged stop can be canceled, under the original lock
+// and after a fresh, flat exchange snapshot. A missing lookup is not terminal.
+async function confirmRestingStopCleared(
+	client: ExecutionClient,
+	position: TokenizedStockContractPosition,
+	failure: unknown,
+	submitted?: StopSubmission,
+) {
+	const { contract, side } = position;
+	const mode = recordedRealMode(position);
+	const environment = position.metadata?.executionEnvironment;
+	if (!mode || typeof environment !== "string") return false;
+	const env = assertQuantEnvironment(mode, environment);
+	if (!submitted?.id) {
+		const rejected = failure instanceof OrderNotSubmittedError || failure instanceof ProtectiveStopAlreadyExistsError ||
+			failure instanceof ProtectiveStopPositionMissingError || failure instanceof ProtectiveStopTriggerCrossedError;
+		if (submitted && !rejected) {
+			// A lost acknowledgement cannot authorize cancellation by symbol.
+			// Only terminal evidence for the exact client ID resolves it.
+			const stop = await client.getProtectiveStopByClientId?.(contract, submitted.clientId);
+			return !!stop?.id && stop.contract === contract && stop.side === side && stop.stopMarket &&
+				stop.active === false && !stop.execution && !stop.unresolvedTrigger;
+		}
+		if (client.findProtectiveStop) return await client.findProtectiveStop(contract, side) === null;
+		const open = await client.getOpenConditionalOrders?.(contract);
+		return Array.isArray(open) && open.length === 0;
+	}
+	const { id, price } = submitted;
+	const read = async () => {
+		const stop = await client.getProtectiveStop?.(contract, id);
+		if (!stop || stop.id !== id || stop.contract !== contract || stop.side !== side ||
+			!stop.stopMarket || stop.execution || stop.unresolvedTrigger) return null;
+		return stop;
+	};
+	const existing = await read();
+	if (!existing) return false;
+	if (existing.active === false) return true;
+	if (!client.cancelProtectiveStop || existing.triggerPrice !== price ||
+		!protectiveStopMatches(existing, { contract, side, price })) return false;
+	if (await verifyTokenizedExchangePosition(client, contract, env) || !(await checkExecutionOwner(dbClient, env.id))) return false;
+	assertQuantEnvironment(mode, environment);
+	await client.cancelProtectiveStop(contract, id).catch(() => {});
+	return (await read())?.active === false;
+}
+
+// Keep the optional take-profit adapter outside the emergency close path.
+async function protectRestingFill(
+	client: ExecutionClient,
+	position: TokenizedStockContractPosition,
+	ownTerminalFill: boolean,
+) {
+	let submitted: StopSubmission | undefined;
+	try {
+		const info = await client.getContractInfo?.(position.contract).catch(() => undefined);
+		const nativeStopId = await attachVerifiedNativeStop(client, position, info, {
+			onSubmitted: stop => { submitted = stop; },
+		});
+		return { info, nativeStopId };
+	} catch (stopErr) {
+		const emergency = ownTerminalFill ? await closeTokenizedPosition(
+			{
+				positionId: position.positionId,
+				percent: 100,
+				source: "equity_resting_native_stop_failed_emergency",
+			},
+			{ client },
+			position,
+		).catch(() => null) : null;
+		const emergencyClosed = Boolean(emergency?.success && emergency.position?.status === "CLOSED");
+		const haltOptions = { environment: String(position.metadata?.executionEnvironment) };
+		if (!emergencyClosed) {
+			await latchAccountHalt(dbClient, `equity_resting_emergency_close_unconfirmed:${position.symbol}:${position.positionId}`,
+				false, haltOptions);
+			throw new Error(`挂单成交后原生止损安装失败，紧急平仓待核验: ${message(stopErr)}`);
+		}
+		if (!(await confirmRestingStopCleared(client, position, stopErr, submitted).catch(() => false))) {
+			await latchAccountHalt(dbClient, `equity_resting_emergency_stop_unconfirmed:${position.symbol}:${position.positionId}`,
+				false, haltOptions);
+			throw new Error("挂单成交后已触发紧急平仓，原生止损状态待核验");
+		}
+		throw new Error(`挂单成交后原生止损安装失败，已触发紧急平仓: ${message(stopErr)}`);
+	}
+}
+
 async function settleTokenizedStockRestingFill(
 	client: ExecutionClient,
 	order: TokenizedStockRestingOrder,
 	filledSize: number,
 	fallbackPrice: number,
-	options: { terminal?: boolean; nowMs?: number } = {},
+	options: { terminal?: boolean; nowMs?: number; source?: "stream" | "poll" | "cancel"; lookupAt?: number } = {},
 ): Promise<TokenizedStockContractPosition | null> {
+	const receiptAt = Date.now();
 	const terminal = options.terminal !== false;
 	const nowMs = options.nowMs ?? Date.now();
 	if (!(filledSize > 0) || !(fallbackPrice > 0)) {
@@ -3294,6 +3446,19 @@ async function settleTokenizedStockRestingFill(
 		} catch {}
 	}
 
+	if (options.source === "stream") {
+		// A private notification may precede userTrades visibility. Never
+		// accelerate an incomplete receipt into a zero-fee or partial ledger row.
+		if (!fills.length || new Set(fills.map(f => f.id)).size !== fills.length ||
+			fills.some(f => !f.id || f.contract !== order.contract || f.positionSide !== order.side ||
+				f.side !== (order.side === "long" ? "buy" : "sell") || !Number.isFinite(f.quantity) || !(f.quantity > 0) ||
+				!Number.isFinite(f.price) || !(f.price > 0) || !Number.isFinite(f.fee) || !f.feeCurrency ||
+				!Number.isSafeInteger(f.timestamp) || !(f.timestamp > 0)) ||
+			Math.abs(addOrderQuantities(fills.map(f => f.quantity)) - filledSize) > filledSize * 1e-8) return null;
+		if (order.executionMode === "dry_run" || !(await checkExecutionOwner(dbClient, order.environment))) return null;
+		assertQuantEnvironment(order.executionMode, order.environment);
+	}
+
 	const mult = Math.max(0, safeNumber(order.metadata?.quantoMultiplier, 1)) || 1;
 	const nowIso = new Date(nowMs).toISOString();
 	const positionId = order.positionId || `tsc_r_${order.id.slice(0, 18)}`;
@@ -3323,6 +3488,7 @@ async function settleTokenizedStockRestingFill(
 		...(fills.length ? { fills } : {}),
 	};
 
+	const writeAt = Date.now();
 	const tx = await dbClient.transaction("write");
 	let settledPosition: TokenizedStockContractPosition | null = null;
 	try {
@@ -3524,12 +3690,16 @@ async function settleTokenizedStockRestingFill(
 
 	// Real mode: immediately attach & verify Binance native STOP_MARKET protective stop
 	if (isReal && settledPosition && settledPosition.stopLoss && typeof client.placeProtectiveStop === "function") {
+		const committedAt = Date.now();
+		let stopAt: number | null = null, takeProfitAt: number | null = null;
+		// Never flatten a pre-existing position merged with an add, or
+		// reduce while the exchange may still fill the remainder.
+		const ownTerminalFill = terminal && settledPosition.positionId === positionId &&
+			settledPosition.contract === order.contract && settledPosition.side === order.side &&
+			settledPosition.quantity === filledSize && settledPosition.idempotencyKey === `resting-fill-${order.id}`;
 		try {
-			const info = await client.getContractInfo?.(settledPosition.contract).catch(() => undefined);
-			const nativeStopId = await attachVerifiedNativeStop(client, settledPosition, info);
-			if (nativeStopId) {
-				settledPosition.nativeStopOrderId = nativeStopId;
-			}
+			const { info, nativeStopId } = await protectRestingFill(client, settledPosition, ownTerminalFill);
+			if (nativeStopId && client.getProtectiveStop) stopAt = Date.now();
 			if (settledPosition.takeProfit && settledPosition.takeProfit > 0) {
 				const tpSync = await syncNativeTakeProfitForContract(dbClient, client as any, {
 					contract: settledPosition.contract,
@@ -3537,8 +3707,9 @@ async function settleTokenizedStockRestingFill(
 					takeProfitPrice: settledPosition.takeProfit,
 					contractInfo: info,
 					persistToSystemConfig: false,
-				});
-				if (tpSync.synced && tpSync.orderId) {
+				}).catch(() => null);
+				if (tpSync?.synced && tpSync.orderId) {
+					takeProfitAt = Date.now();
 					settledPosition.metadata = {
 						...(settledPosition.metadata || {}),
 						nativeTpOrderId: tpSync.orderId,
@@ -3550,22 +3721,15 @@ async function settleTokenizedStockRestingFill(
 					}).catch(() => {});
 				}
 			}
-		} catch (stopErr) {
-			// Emergency flatten if native protective stop cannot be attached on a newly filled live position
-			const emergency = await executeTokenizedStockContractClose(
-				{
-					positionId: settledPosition.positionId,
-					percent: 100,
-					source: "equity_resting_native_stop_failed_emergency",
-				},
-				{ client },
-			).catch(() => null);
-			const emergencyClosed = Boolean(emergency?.success && emergency.position?.status === "CLOSED");
-			if (!emergencyClosed) {
-				await latchAccountHalt(dbClient, `equity_resting_emergency_close_unconfirmed:${settledPosition.symbol}:${settledPosition.positionId}`).catch(() => {});
-				throw new Error(`挂单成交后原生止损安装失败，紧急平仓待核验: ${message(stopErr)}`);
-			}
-			throw new Error(`挂单成交后原生止损安装失败，已触发紧急平仓: ${message(stopErr)}`);
+		} finally {
+			const times = fills.map(f => f.timestamp).filter(t => Number.isSafeInteger(t) && t > 0);
+			equityRestingTimings.record(order.id, {
+				environment: order.environment, source: options.source ?? "poll",
+				takeProfitRequested: (settledPosition.takeProfit ?? 0) > 0,
+				firstFillAt: times.length ? times.reduce((a, b) => Math.min(a, b)) : null,
+				lastFillAt: times.length ? times.reduce((a, b) => Math.max(a, b)) : null,
+				lookupAt: options.lookupAt ?? receiptAt, receiptAt, writeAt, committedAt, stopAt, takeProfitAt,
+			});
 		}
 	}
 
@@ -3586,16 +3750,14 @@ async function cancelAndFinalizeTokenizedRestingOrder(
 		} catch (err) {
 			if (!isBenignRestingCancelError(err)) throw err;
 		}
-		const latest = await client.getOrder(order.orderId, order.contract);
-		verifyEntryReceipt(latest, order.orderId, order.id, order.contract);
-		const parsed = parseFilledOrder(latest, order.limitPrice);
+		const { parsed, lookupAt } = await readVerifiedRestingReceipt(client, order);
 		if (!parsed.isTerminal || parsed.filledSize < order.filledQuantity) {
 			throw new Error("美股限价挂单撤单终态尚未确认");
 		}
 		if (parsed.filledSize > 0) {
 			await settleTokenizedStockRestingFill(client, order, parsed.filledSize, parsed.fillPrice, {
 				terminal: true,
-				nowMs,
+				nowMs, lookupAt, source: "cancel",
 			});
 			return {
 				status: parsed.filledSize >= order.quantity - 1e-8 ? "filled" : "partially_filled",
@@ -4110,11 +4272,17 @@ export async function cancelTokenizedStockRestingOrder(
 
 	let cancelledCount = 0;
 	let settledCount = 0, pending=0, partial=0;
-	for (const order of targets) {
-        if(order.status!=="open" || (order.executionMode!=="dry_run" && order.environment!==quantEnvironment().id)){pending++;continue;}
-        const release = tryAcquireTradeExecution(normalizeTokenizedStockContract(order.symbol).baseSymbol, false);
+	for (const target of targets) {
+		if (target.status !== "open") { pending++; continue; }
+		const release = tryAcquireTradeExecution(normalizeTokenizedStockContract(target.symbol).baseSymbol, false);
 		if (!release) {pending++;continue;}
 		try {
+			const order = await readActiveRestingOrder(target.id);
+			if (!order || order.status !== "open" || order.contract !== target.contract ||
+				(order.executionMode !== "dry_run" && order.environment !== quantEnvironment().id)) {
+				pending++;
+				continue;
+			}
 			const client =
 				options.client ||
 				(order.executionMode === "dry_run"
@@ -4144,6 +4312,68 @@ export async function cancelTokenizedStockRestingOrder(
 	};
 }
 
+async function readVerifiedRestingReceipt(
+	client: ExecutionClient,
+	order: TokenizedStockRestingOrder,
+	source: "stream" | "poll" = "poll",
+) {
+	const lookupAt = Date.now();
+	const raw = order.orderId
+		? await client.getOrder?.(order.orderId, order.contract)
+		: await client.getOrderByClientId?.(order.id, order.contract);
+	if (!raw) throw new Error("resting_receipt_missing");
+	const receipt = raw as { id?: string; orderId?: string; size?: string; orderType?: string; positionSide?: string; closePosition?: boolean };
+	const receiptId = String(receipt.id ?? receipt.orderId ?? "").trim();
+	verifyEntryReceipt(raw, order.orderId || receiptId, order.id, order.contract);
+	// Historical recovery clients may omit optional attributes, but no path
+	// may accept an explicit contradiction. Early settlement requires all of them.
+	const strict = source === "stream";
+	const parsed = parseFilledOrder(raw, strict ? 0 : order.limitPrice);
+	const signedQuantity = order.side === "long" ? order.quantity : -order.quantity;
+	if (receipt.closePosition || parsed.filledSize > order.quantity ||
+		((strict || receipt.orderType != null) && receipt.orderType !== "limit") ||
+		((strict || receipt.positionSide != null) && receipt.positionSide !== order.side) ||
+		((strict || receipt.size != null) && Number(receipt.size) !== signedQuantity)) {
+		throw new Error("resting_entry_receipt_mismatch");
+	}
+	return { parsed, receiptId, lookupAt };
+}
+
+/** The stream only wakes reconciliation of one known entry. Non-terminal
+ * receipts and partial fills keep the existing poll and cancellation policy. */
+export async function syncTokenizedStockRestingFill(
+	hint: { symbol: string; clientOrderId: string },
+	options: { client?: ExecutionClient; nowMs?: number } = {},
+): Promise<"settled" | "busy" | "ignored"> {
+	const env = quantEnvironment();
+	if (!isTokenizedStockModuleEnabled() || !getExchangeCapabilities(env.exchange).supportsTradFiEquityPerp) return "ignored";
+	await ensureStorage();
+	const snapshot = captureTradeExecutionState();
+	const order = await readActiveRestingOrder(hint.clientOrderId);
+	if (!order || order.environment !== env.id || order.executionMode !== env.network ||
+		order.symbol !== hint.symbol || order.contract !== normalizeTokenizedStockContract(hint.symbol).contract ||
+		order.filledQuantity !== 0 || order.positionId || !(order.stopLoss > 0) ||
+		order.source === "dashboard_manual_limit_add" || order.intentNote?.includes("addToPositionId")) return "ignored";
+	const release = tryAcquirePositionReconciliation(order.contract, snapshot);
+	if (!release) return "busy";
+	try {
+		if (!order.orderId || order.status === "preparing" || !(await checkExecutionOwner(dbClient, env.id))) return "ignored";
+		assertQuantEnvironment(order.executionMode, env.id);
+		const client = options.client ?? createExchangeClientForExecutionMode(order.executionMode) as ExecutionClient;
+		if (!client.placeProtectiveStop || !client.getProtectiveStop || !client.getExecutionFills) return "ignored";
+		const { parsed, lookupAt } = await readVerifiedRestingReceipt(client, order, "stream");
+		if (!parsed.isTerminal || !parsed.isFilled) return "ignored";
+		if (parsed.filledSize !== order.quantity || !(parsed.fillPrice > 0)) throw new Error("resting_entry_receipt_mismatch");
+		assertQuantEnvironment(order.executionMode, env.id);
+		const position = await settleTokenizedStockRestingFill(client, order, parsed.filledSize, parsed.fillPrice, {
+			terminal: true, nowMs: options.nowMs ?? Date.now(), lookupAt, source: "stream",
+		});
+		return position ? "settled" : "ignored";
+	} finally {
+		release();
+	}
+}
+
 /**
  * 后台每 5 秒自动巡检所有活动中的美股永续被动限价挂单 (Post-Only GTX)：
  * - 无活动挂单时立即返回，零网络请求开销；
@@ -4155,8 +4385,9 @@ export async function syncTokenizedStockRestingOrders(
 	options: { client?: ExecutionClient; nowMs?: number; onlyId?: string; liveAccountRisk?: LiveAccountRisk | null } = {},
 ): Promise<TokenizedStockRestingSyncSummary> {
 	await ensureStorage();
-	const active = await getActiveRestingOrdersInternal();
-	const targets = options.onlyId ? active.filter((o) => o.id === options.onlyId) : active;
+	const targets = options.onlyId
+		? [await readActiveRestingOrder(options.onlyId)].filter((o): o is TokenizedStockRestingOrder => !!o)
+		: await getActiveRestingOrdersInternal();
 	if (!targets.length) {
 		return { checked: 0, settled: 0, cancelled: 0, actions: [] };
 	}
@@ -4202,10 +4433,16 @@ export async function syncTokenizedStockRestingOrders(
 	let cancelled = 0;
 	const actions: TokenizedStockRestingSyncSummary["actions"] = [];
 
-	for (const order of targets) {
-		const release = tryAcquireTradeExecution(normalizeTokenizedStockContract(order.symbol).baseSymbol, false);
+	for (const target of targets) {
+		const release = tryAcquireTradeExecution(normalizeTokenizedStockContract(target.symbol).baseSymbol, false);
 		if (!release) continue;
+		let order = target;
 		try {
+			// Safety and market checks above may have yielded to a fill or cancel.
+			// A stale poll must never reopen a terminal order.
+			const current = await readActiveRestingOrder(target.id);
+			if (!current || current.contract !== target.contract) continue;
+			order = current;
 			if (order.environment !== quantEnvironment().id) throw new Error("resting_environment_mismatch");
 			const orderMode = order.executionMode;
 			const expires = Math.min(Date.parse(order.expiresAt), closingOrderDeadline(order.strategy, Date.parse(order.createdAt)));
@@ -4264,13 +4501,7 @@ export async function syncTokenizedStockRestingOrders(
 			// Real mode (testnet / live)
 			// A missing receipt after a timeout is not proof of non-submission.
 			// Keep the intent active so the next poll can reconcile the same client ID.
-			const raw = order.orderId
-				? await client.getOrder?.(order.orderId, order.contract)
-				: await client.getOrderByClientId?.(order.id, order.contract);
-			if (!raw) throw new Error("resting_receipt_missing");
-			const receipt = raw as { id?: string; orderId?: string };
-			const receiptId = String(receipt.id ?? receipt.orderId ?? "").trim();
-			verifyEntryReceipt(raw, order.orderId || receiptId, order.id, order.contract);
+			const { parsed, receiptId, lookupAt } = await readVerifiedRestingReceipt(client, order);
 			if (!order.orderId || order.status==="uncertain" || order.status==="preparing") {
 				order.orderId = receiptId;
 				await dbClient.execute({
@@ -4279,13 +4510,12 @@ export async function syncTokenizedStockRestingOrders(
 				});
 			}
 
-			const parsed = parseFilledOrder(raw, order.limitPrice);
 			if (parsed.filledSize < order.filledQuantity) throw new Error("regressing_resting_receipt");
 			if (!parsed.isTerminal && parsed.filledSize > 0) {
 				try {
 					await settleTokenizedStockRestingFill(client, order, parsed.filledSize, parsed.fillPrice, {
 						terminal: false,
-						nowMs,
+						nowMs, lookupAt,
 					});
 				} finally {
 					order.filledQuantity = parsed.filledSize;
@@ -4305,7 +4535,7 @@ export async function syncTokenizedStockRestingOrders(
 				if (parsed.filledSize > 0) {
 					await settleTokenizedStockRestingFill(client, order, parsed.filledSize, parsed.fillPrice, {
 						terminal: true,
-						nowMs,
+						nowMs, lookupAt,
 					});
 					settled++;
 					actions.push({
@@ -5102,10 +5332,19 @@ export async function modifyTokenizedStockRestingOrder(
 		if (order.side === "short" && !(nextSl > order.limitPrice)) {
 			return { success: false, message: "做空挂单止损价必须高于挂单价" };
 		}
-		await dbClient.execute({
-			sql: "UPDATE tokenized_stock_resting_orders SET stop_loss=?, take_profit=?, expires_at=?, updated_at=? WHERE id=? AND status='open'",
-			args: [nextSl, nextTp, nextExpIso, new Date(nowMs).toISOString(), order.id],
-		});
+		const pending = { success: false, state: "reconciling", message: "挂单状态待核验，请勿重复提交" };
+		const release = tryAcquireTradeExecution(order.contract, false);
+		if (!release) return pending;
+		try {
+			const updated = await dbClient.execute({
+				sql: `UPDATE tokenized_stock_resting_orders SET stop_loss=?, take_profit=?, expires_at=?, updated_at=?
+				      WHERE id=? AND environment=? AND status='open' AND updated_at=?`,
+				args: [nextSl, nextTp, nextExpIso, new Date(nowMs).toISOString(), order.id, quantEnvironment().id, order.updatedAt],
+			});
+			if (updated.rowsAffected !== 1) return pending;
+		} finally {
+			release();
+		}
 		return {
 			success: true,
 			id: order.id,

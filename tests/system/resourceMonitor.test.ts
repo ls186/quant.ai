@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { hostMetrics, ResourceMonitor, resourceConfig } from "../../src/services/resourceMonitor";
+import { hostMetrics, parseDiskStats, ResourceMonitor, resourceConfig } from "../../src/services/resourceMonitor";
 
 const config = resourceConfig({});
 const step = config.intervalMs;
@@ -31,6 +31,34 @@ test("Linux counters and reserved blocks, missing sources remain unknown", () =>
 		{ diskUsedPct: 85, diskFreeGB: 1.5, availableMiB: 768, swapIn: 0, swapOut: 12 });
 	assert.deepEqual(hostMetrics(null, "MemFree: 123 kB", "pswpin -1"),
 		{ diskUsedPct: null, diskFreeGB: null, availableMiB: null, swapIn: null, swapOut: null });
+});
+
+test("Linux disk times use completed whole-device deltas, not partitions or stale totals", async () => {
+	const { sample, monitor, events } = fixture();
+	const reading = (n: number) => ({ ...healthy, diskIo: parseDiskStats([
+		`252 0 vda ${n} 0 0 ${3*n} ${n} 0 0 ${6*n} 0 0 0`,
+		`252 1 vda1 ${n} 0 0 ${3*n} ${n} 0 0 ${6*n} 0 0 0`,
+		`259 0 nvme0n1 ${2*n} 0 0 ${12*n} 5 0 0 3 0 0 0`,
+		`259 1 nvme0n1p1 ${n} 0 0 ${n} 0 0 0 0 0 0 0`,
+	].join("\n")) });
+	sample(reading(10));
+	assert.equal(monitor.snapshot().latest?.diskReadAwaitMs, null);
+	sample(reading(15));
+	const current = monitor.snapshot().latest!;
+	assert.deepEqual([current.diskReads, current.diskWrites, current.diskReadAwaitMs, current.diskWriteAwaitMs], [15, 5, 5, 6]);
+	assert(!("diskIo" in current));
+	sample(reading(15));
+	assert.equal(monitor.snapshot().latest?.diskWriteAwaitMs, null);
+	sample(reading(1));
+	assert.equal(monitor.snapshot().latest?.diskReads, null);
+	sample(reading(4), 2 * step);
+	assert.equal(monitor.snapshot().latest?.diskReadAwaitMs, null);
+	sample({ ...healthy, diskIo: parseDiskStats("252 0 vda malformed") });
+	assert.equal(monitor.snapshot().latest?.diskReadAwaitMs, null);
+	sample(healthy);
+	assert.equal(monitor.snapshot().latest?.diskWrites, null);
+	await Promise.resolve();
+	assert.deepEqual(events, []);
 });
 
 test("inclusive levels, duplicate suppression, missing sample, downgrade and recovery", async () => {

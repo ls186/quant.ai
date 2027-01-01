@@ -106,11 +106,12 @@
    expectedHalt=data.accountHalt;
    const failure=data.nativeProtectionFailure;
    el('mode').textContent=expectedHalt.closeRequired?'仅允许平仓':'暂停新增仓位';
-   el('state').textContent=failure?.stage==='cleanup_stop'?'触发时未能核验旧止损单终态，系统保留追踪并暂停新增风险。':
+   const reason=String(expectedHalt.reason || '未记录');
+   const summary=failure?.stage==='cleanup_stop'?'触发时未能核验旧止损单终态，系统保留追踪并暂停新增风险。':
     failure?'触发时原生止损核验失败，系统已暂停新增风险。':'账户已触发风控保护，请核对故障后再恢复。';
+   QuantI18n.bind(el('state'), t => failure ? t(summary) : (QuantUI.accountHaltLabel(reason,t) || t(summary)));
    el('time').textContent=formatTime(expectedHalt.triggeredAt);
    el('stage').textContent=failure?`${stages[failure.stage] || '保护核验'}${failure.contract?` · ${failure.contract}`:''}`:'未记录，请查看技术详情';
-   const reason=String(expectedHalt.reason || '未记录');
    const detail=[`熔断原因：${reason}`,`触发时间：${expectedHalt.triggeredAt}`];
    if(failure){
     detail.push(`首次故障阶段：${failure.stage}`,`首次故障时间：${formatTime(failure.failedAt)}`);

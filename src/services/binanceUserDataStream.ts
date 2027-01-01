@@ -3,6 +3,7 @@ import { EventEmitter } from "node:events";
 import WebSocket from "ws";
 import { binancePrivateRestBaseUrl } from "./binanceEndpointConfig";
 import { createExchangeClient, getExchangeType } from "./exchangeClient";
+import { getExchangeCapabilities } from "./exchangeCapabilities";
 import { createClient } from "../database/runtimeClient";
 import { reconcileLocalPositionsWithExchange } from "../utils/tradeReconciliation";
 import { runNativeProtectionCheck } from "./nativeProtection";
@@ -49,6 +50,7 @@ export interface ParsedUserStreamSignal {
   symbols: string[];
   reason: string;
   listenKeyExpired?: boolean;
+  equityFill?: { symbol: string; clientOrderId: string };
 }
 
 /**
@@ -93,10 +95,15 @@ export function parseBinanceUserDataPayload(raw: unknown): ParsedUserStreamSigna
     const orderStatus = String(o.X || "").trim().toUpperCase();
     const orderType = String(o.ot || o.o || "").trim().toUpperCase();
     if (!symbol) return { relevant: false, symbols: [], reason: "missing_symbol" };
+    // Only our own terminal equity maker entries get an early receipt check.
+    // Never parse the numeric exchange ID, price or quantity from the stream.
+    const makerFill = orderType === "LIMIT" && o.f === "GTX" && o.x === "TRADE" &&
+      orderStatus === "FILLED" && !o.R && !o.cp && typeof o.c === "string" && /^eqr[0-9a-f]{20}$/.test(o.c);
     return {
       relevant: true,
       symbols: [symbol],
       reason: `ORDER:${orderType}:${orderStatus}`,
+      ...(makerFill && { equityFill: { symbol, clientOrderId: o.c } }),
     };
   }
 
@@ -139,6 +146,7 @@ class BinanceUserDataStreamService {
 
   private pendingSymbols = new Set<string>();
   private pendingReasons = new Set<string>();
+  private readonly equityFillChecks = new Map<string, symbol>();
   private syncInFlight: Promise<void> | null = null;
   private syncQueuedAgain = false;
   private onPositionsRefreshed: ((positions: any[]) => void) | null = null;
@@ -220,6 +228,7 @@ class BinanceUserDataStreamService {
   public stop(): void {
     this.running = false;
     this.connected = false;
+    this.equityFillChecks.clear();
     if (this.keepaliveTimer) {
       clearInterval(this.keepaliveTimer);
       this.keepaliveTimer = null;
@@ -322,7 +331,7 @@ class BinanceUserDataStreamService {
       });
 
       ws.on("message", (raw: WebSocket.Data) => {
-        if (!this.running) return;
+        if (!this.running || this.ws !== ws) return;
         try {
           const text = typeof raw === "string"
             ? raw
@@ -364,6 +373,28 @@ class BinanceUserDataStreamService {
     }
   }
 
+  private async checkEquityFill(hint: NonNullable<ParsedUserStreamSignal["equityFill"]>) {
+    const id = hint.clientOrderId;
+    if (this.equityFillChecks.has(id) || this.equityFillChecks.size >= 16) return;
+    const ticket = Symbol();
+    const socket = this.ws;
+    this.equityFillChecks.set(id, ticket);
+    try {
+      const { syncTokenizedStockRestingFill } = await import("./tokenizedStockContractTradingService");
+      // The exchange event can arrive before placeOrder returns. Only retry
+      // local lock contention. An ambiguous REST response waits for the poll.
+      for (const delay of [0, 75, 225, 500]) {
+        if (delay) await new Promise<void>(resolve => setTimeout(resolve, delay).unref());
+        if (!this.running || socket !== this.ws || this.equityFillChecks.get(id) !== ticket) return;
+        if (await syncTokenizedStockRestingFill(hint) !== "busy") return;
+      }
+    } catch {
+      logger.warn("美股限价成交快速核验异常，保留定时巡检与账户风控");
+    } finally {
+      if (this.equityFillChecks.get(id) === ticket) this.equityFillChecks.delete(id);
+    }
+  }
+
   public handleParsedMessage(payload: unknown): ParsedUserStreamSignal {
     const signal = parseBinanceUserDataPayload(payload);
     if (signal.listenKeyExpired) {
@@ -373,6 +404,10 @@ class BinanceUserDataStreamService {
     }
     if (!signal.relevant) return signal;
     onStopStreamChange("binance", signal.symbols, payload, error => logger.warn({ error: String(error) }, "原生止损失效标记写入失败"));
+    if (signal.equityFill && this.running && isTokenizedStockModuleEnabled() &&
+        getExchangeCapabilities(getExchangeType()).supportsTradFiEquityPerp) {
+      void this.checkEquityFill(signal.equityFill);
+    }
 
     this.eventsReceived++;
     this.lastEventAt = new Date().toISOString();

@@ -16,6 +16,7 @@ import type { FundingRateHistoryPoint } from "../exchangeClient";
 import { quoteTurnover } from "../../scanner/utils/liquidityEvidence";
 import { peekExistingScannerSeries } from "../../scanner/marketScanner";
 import {
+	BINANCE_OI_MAX_AGE_MS,
 	clearEnrichmentCaches,
 	getBinanceOiCoverageSnapshot,
 	getBinanceOiRevision,
@@ -61,7 +62,6 @@ interface CacheBucket<T> {
 interface HistoryPoint {
 	ts: number;
 	price: number;
-	oiUsd: number | null;
 }
 
 type FetchJsonFn = (url: string, exchange: MarketBoardExchange, timeoutMs?: number) => Promise<any>;
@@ -101,11 +101,23 @@ function publish(snapshot: RawVenueSnapshot, key: string, expiresAt = Infinity) 
 		marketBoardRealtimeHub.clearDegraded(exchange, "http_429");
 		marketBoardRealtimeHub.clearDegraded(exchange, "http_418");
 	}
+	const coverage = {
+		at: Date.now(), denominatorCount: snapshot.rows.length, currentUsdCount: 0,
+		currentBaseCount: 0, usdChange15mCount: 0, baseChange15mCount: 0,
+	};
 	for (const row of [...snapshot.rows, ...(snapshot.equities ?? [])]) {
+		if (row.assetClass === "crypto_perp" && row.oiAt != null) {
+			expiresAt = Math.min(expiresAt, row.oiAt + oiAgeLimit[exchange] + 1);
+			if (row.openInterestUsd != null) coverage.currentUsdCount++;
+			if (row.openInterestBase != null) coverage.currentBaseCount++;
+			if (row.oiChange15mPct != null) coverage.usdChange15mCount++;
+			if (row.oiBaseChange15mPct != null) coverage.baseChange15mCount++;
+		}
 		expiresAt = Math.min(expiresAt, row.observedAt + MAX_QUOTE_AGE_MS,
 			(row.bookAt ?? Infinity) + MAX_QUOTE_AGE_MS, (row.fundingAt ?? Infinity) + MAX_FUNDING_AGE_MS,
 			row.nextFundingTimeMs ?? Infinity);
 	}
+	health.oiCoverage = Object.freeze(coverage);
 	normalized.set(exchange, { key, expiresAt, snapshot });
 	return snapshot;
 }
@@ -145,6 +157,7 @@ export function clearMarketBoardFeedCaches(): void {
 	inflightStore.clear();
 	failCooldownStore.clear();
 	rollingHistory.clear();
+	oiHistory.clear();
 	clearEnrichmentCaches();
 	venueHealthMap.binance = defaultHealth("binance");
 	venueHealthMap.okx = defaultHealth("okx");
@@ -194,7 +207,63 @@ function calcFundingNormalized(rate: number | null, intervalHours: number): {
 	return { dailyPct, annualizedPct };
 }
 
-function recordRollingPoint(exchange: MarketBoardExchange, symbol: string, price: number, oiUsd: number | null, now: number) {
+const oiAgeLimit: Record<MarketBoardExchange, number> = {
+	binance: BINANCE_OI_MAX_AGE_MS, okx: MAX_FUNDING_AGE_MS, gate: MAX_QUOTE_AGE_MS,
+};
+type OiPoint = { at: number; base: number | null; usd: number | null };
+const oiHistory = new Map<string, { scale: number | null; points: OiPoint[] }>();
+const missingOi = {
+	oiAt: undefined, oiWindowStartAt: undefined, openInterestBase: null, openInterestUsd: null,
+	oiChange15mPct: null, oiBaseChange15mPct: undefined,
+};
+
+function oiChange(before: number | null | undefined, after: number | null) {
+	if (before == null || before <= 0 || after == null) return null;
+	const change = (after - before) / before * 100;
+	return Number.isFinite(change) ? Number(change.toFixed(3)) : null;
+}
+
+// OI is sparse and has its own event clock. A quote tick cannot extend a
+// cached sample or fill missing endpoints. Keep at most 32 half-minute buckets.
+function openInterestMetrics(
+	exchange: MarketBoardExchange, nativeId: string, scale: number | null,
+	at: number | undefined, base: number | null, usd: number | null, now: number,
+) {
+	if (!at || !recent(at, oiAgeLimit[exchange], now) || at > now) return missingOi;
+	if (base != null && (!Number.isFinite(base) || base < 0)) base = null;
+	if (usd != null && (!Number.isFinite(usd) || usd < 0)) usd = null;
+	if (base == null && usd == null) return missingOi;
+	const key = `${exchange}:${nativeId}`;
+	let history = oiHistory.get(key);
+	if (!history || history.scale !== scale) {
+		history = { scale, points: [] };
+		boundedSet(oiHistory, key, history, HISTORY_MAX_KEYS);
+	}
+	const points = history.points;
+	const last = points.at(-1);
+	if (last && at < last.at) return missingOi;
+	if (!last || at > last.at) {
+		if (last && Math.floor(at / HISTORY_BUCKET_MS) === Math.floor(last.at / HISTORY_BUCKET_MS)) points.pop();
+		points.push({ at, base, usd });
+	} else {
+		base = last.base;
+		usd = last.usd;
+	}
+	const target = at - 15 * 60_000;
+	while (points[0].at < target - HISTORY_BUCKET_MS) points.shift();
+	let prior: OiPoint | undefined;
+	for (const point of points) {
+		if (point.at > target + HISTORY_BUCKET_MS) break;
+		if (!prior || Math.abs(point.at - target) < Math.abs(prior.at - target)) prior = point;
+	}
+	return {
+		oiAt: at, oiWindowStartAt: prior?.at ?? null, openInterestBase: base, openInterestUsd: usd,
+		oiChange15mPct: oiChange(prior?.usd, usd),
+		oiBaseChange15mPct: scale == null ? null : oiChange(prior?.base, base),
+	};
+}
+
+function recordRollingPoint(exchange: MarketBoardExchange, symbol: string, price: number, now: number) {
 	if (!Number.isFinite(price) || price <= 0) return;
 	const key = `${exchange}:${symbol}`;
 	let points = rollingHistory.get(key);
@@ -212,7 +281,7 @@ function recordRollingPoint(exchange: MarketBoardExchange, symbol: string, price
 	else if (last && Math.floor(now / HISTORY_BUCKET_MS) === Math.floor(last.ts / HISTORY_BUCKET_MS)) {
 		points.pop();
 	}
-	points.push({ ts: now, price, oiUsd });
+	points.push({ ts: now, price });
 	if (points.length > HISTORY_MAX_POINTS) {
 		points.splice(0, points.length - HISTORY_MAX_POINTS);
 	}
@@ -222,7 +291,6 @@ function computeRollingMetrics(
 	exchange: MarketBoardExchange,
 	symbol: string,
 	currentPrice: number,
-	currentOi: number | null,
 	now: number,
 	assetClass: "crypto_perp" | "us_equity" = "crypto_perp",
 ) {
@@ -231,9 +299,9 @@ function computeRollingMetrics(
 	if ((!points || points.length <= 1) && assetClass === "crypto_perp" && !customFetchOverride && !customSnapshotOverride) {
 		const seeded = peekExistingScannerSeries(symbol, exchange, assetClass, 70 * 60_000, now);
 		if (seeded && seeded.length > 1) {
-			const seededPts: HistoryPoint[] = seeded.map((pt) => ({ ts: pt.ts, price: pt.price, oiUsd: null }));
+			const seededPts: HistoryPoint[] = seeded.map((pt) => ({ ts: pt.ts, price: pt.price }));
 			if (currentPrice > 0 && seededPts[seededPts.length - 1].ts < now) {
-				seededPts.push({ ts: now, price: currentPrice, oiUsd: currentOi });
+				seededPts.push({ ts: now, price: currentPrice });
 			}
 			points = seededPts;
 		}
@@ -243,7 +311,6 @@ function computeRollingMetrics(
 			priceChange5m: null as number | null,
 			priceChange15m: null as number | null,
 			priceChange1h: null as number | null,
-			oiChange15mPct: null as number | null,
 			sparkline: currentPrice > 0 ? [currentPrice] : [],
 		};
 	}
@@ -288,7 +355,6 @@ function computeRollingMetrics(
 		priceChange5m: pctChange(p5m?.price, currentPrice),
 		priceChange15m: pctChange(p15m?.price, currentPrice),
 		priceChange1h: pctChange(p1h?.price, currentPrice),
-		oiChange15mPct: pctChange(p15m?.oiUsd, currentOi),
 		sparkline,
 	};
 }
@@ -321,7 +387,7 @@ function attachIssue(health: VenueFeedHealth, expired: boolean, ...sources: Vers
 function failedSnapshot(exchange: MarketBoardExchange, error: unknown): RawVenueSnapshot {
 	const issue = feedIssue(error);
 	const health = {
-		...venueHealthMap[exchange], ok: false, stale: true, symbolCount: 0, issue,
+		...venueHealthMap[exchange], ok: false, stale: true, symbolCount: 0, issue, oiCoverage: undefined,
 		coolingDown: issue === "upstream_limit" || isExchangeEndpointCoolingDown("ticker", exchange),
 		error: "行情暂不可用",
 	};
@@ -638,13 +704,12 @@ async function fetchBinanceSnapshot(): Promise<RawVenueSnapshot> {
 			const listedAtMs = meta?.listedAtMs ?? null;
 			const listedDays = listedAtMs ? Math.max(0, Math.floor((now - listedAtMs) / 86_400_000)) : null;
 			const oiSample = meta.equity ? null : getBinanceOiSample(base, now);
-			const openInterestBase = oiSample?.openInterestBase ?? null;
-			const openInterestUsd = oiSample
-				? (oiSample.openInterestUsd ?? (price > 0 ? Number((oiSample.openInterestBase * price).toFixed(2)) : null))
-				: null;
+			const oi = oiSample?.contract === rawSym
+				? openInterestMetrics("binance", rawSym, 1, oiSample.observedAt, oiSample.openInterestBase, oiSample.openInterestUsd, now)
+				: missingOi;
 
-			recordRollingPoint("binance", base, price, openInterestUsd, observedAt);
-			const rolling = computeRollingMetrics("binance", base, price, openInterestUsd, observedAt, meta.equity ? "us_equity" : "crypto_perp");
+			recordRollingPoint("binance", base, price, observedAt);
+			const rolling = computeRollingMetrics("binance", base, price, observedAt, meta.equity ? "us_equity" : "crypto_perp");
 			const quoteFresh = classifyFieldFreshness(observedAt, now, MAX_QUOTE_AGE_MS);
 			const bookFresh = classifyFieldFreshness(bookAt, now, MAX_QUOTE_AGE_MS);
 			const fundingFresh = classifyFieldFreshness(fundingAt, now, MAX_FUNDING_AGE_MS);
@@ -684,9 +749,12 @@ async function fetchBinanceSnapshot(): Promise<RawVenueSnapshot> {
 				markPrice,
 				indexPrice,
 				basisBps: calcBasisBps(markPrice, indexPrice),
-				openInterestBase,
-				openInterestUsd,
-				oiChange15mPct: rolling.oiChange15mPct,
+				openInterestBase: oi.openInterestBase,
+				openInterestUsd: oi.openInterestUsd,
+				oiChange15mPct: oi.oiChange15mPct,
+				oiAt: oi.oiAt,
+				oiWindowStartAt: oi.oiWindowStartAt,
+				oiBaseChange15mPct: oi.oiBaseChange15mPct,
 				freshness: {
 					quote: quoteFresh.state,
 					book: bookFresh.state,
@@ -718,7 +786,6 @@ async function fetchBinanceSnapshot(): Promise<RawVenueSnapshot> {
 					coolingDown: bSnap.coolingDown,
 					requireActiveLease: true,
 					reserveWeight: (w) => tryReserveBoardBudget("binance", false, w),
-					now,
 				}).catch(() => {});
 			}
 		}
@@ -794,7 +861,7 @@ async function fetchOkxSnapshot(): Promise<RawVenueSnapshot> {
 		const previous = normalized.get("okx");
 		if (previous?.key === version && previous.expiresAt > now) return previous.snapshot;
 
-		const metaMap = new Map<string, { listedAtMs: number | null; unitScale: number; uly: string }>();
+		const metaMap = new Map<string, { listedAtMs: number | null; unitScale: number | null; uly: string }>();
 		const instRows = Array.isArray(instRes.value?.data) ? instRes.value.data : [];
 		for (const inst of instRows) {
 			const instId = String(inst?.instId || "").toUpperCase();
@@ -805,10 +872,10 @@ async function fetchOkxSnapshot(): Promise<RawVenueSnapshot> {
 				!shouldIncludeInScannerUniverse(base) || !cryptoContractKind(inst, "okx", base)) continue;
 			const listTime = num(inst.listTime);
 			const ctVal = num(inst.ctVal);
-			metaMap.set(instId, { listedAtMs: listTime && listTime > 0 ? listTime : null, unitScale: ctVal && ctVal > 0 ? ctVal : 1, uly: String(inst.uly).toUpperCase() });
+			metaMap.set(instId, { listedAtMs: listTime && listTime > 0 ? listTime : null, unitScale: ctVal && ctVal > 0 ? ctVal : null, uly: String(inst.uly).toUpperCase() });
 		}
 
-		const oiMap = new Map<string, { usd: number; base: number | null }>();
+		const oiMap = new Map<string, OiPoint>();
 		let derivativesExpireAt = Infinity;
 		const oiRows = Array.isArray(oiRes.value?.data) ? oiRes.value.data : [];
 		for (const row of oiRows) {
@@ -819,9 +886,10 @@ async function fetchOkxSnapshot(): Promise<RawVenueSnapshot> {
 			const oiUsd = num(row?.oiUsd);
 			const oiCcy = num(row?.oiCcy);
 			const oiContracts = num(row?.oi);
-			const unitScale = metaMap.get(instId)?.unitScale ?? 1;
-			const oiBase = oiCcy !== null && oiCcy >= 0 ? oiCcy : (oiContracts !== null && oiContracts >= 0 ? oiContracts * unitScale : null);
-			if (instId && oiUsd !== null && oiUsd >= 0) oiMap.set(instId, { usd: oiUsd, base: oiBase });
+			const unitScale = metaMap.get(instId)?.unitScale;
+			const oiBase = oiCcy !== null && oiCcy >= 0 ? oiCcy :
+				(oiContracts !== null && oiContracts >= 0 && unitScale ? oiContracts * unitScale : null);
+			if (instId && at > (oiMap.get(instId)?.at ?? 0)) oiMap.set(instId, { at, usd: oiUsd, base: oiBase });
 		}
 
 		const markMap = new Map<string, { price: number; at: number }>();
@@ -912,8 +980,7 @@ async function fetchOkxSnapshot(): Promise<RawVenueSnapshot> {
 				? calcBasisBps(markPrice, indexPrice)
 				: null;
 			const oiInfo = oiMap.get(instId);
-			const openInterestUsd = oiInfo?.usd ?? null;
-			const openInterestBase = oiInfo?.base ?? null;
+			const oi = oiInfo ? openInterestMetrics("okx", instId, meta.unitScale, oiInfo.at, oiInfo.base, oiInfo.usd, now) : missingOi;
 			const amplitude24hPct =
 				high24h !== null && low24h !== null && low24h > 0
 					? Number((((high24h - low24h) / low24h) * 100).toFixed(2))
@@ -925,8 +992,8 @@ async function fetchOkxSnapshot(): Promise<RawVenueSnapshot> {
 			const listedAtMs = meta?.listedAtMs ?? null;
 			const listedDays = listedAtMs ? Math.max(0, Math.floor((now - listedAtMs) / 86_400_000)) : null;
 
-			recordRollingPoint("okx", base, price, openInterestUsd, observedAt);
-			const rolling = computeRollingMetrics("okx", base, price, openInterestUsd, observedAt);
+			recordRollingPoint("okx", base, price, observedAt);
+			const rolling = computeRollingMetrics("okx", base, price, observedAt);
 			const quoteFresh = classifyFieldFreshness(observedAt, now, MAX_QUOTE_AGE_MS);
 			const bookFresh = classifyFieldFreshness(bookAt, now, MAX_QUOTE_AGE_MS);
 			const fundingFresh = classifyFieldFreshness(fInfo?.at, now, MAX_FUNDING_AGE_MS);
@@ -941,7 +1008,7 @@ async function fetchOkxSnapshot(): Promise<RawVenueSnapshot> {
 					assetClass: "crypto_perp",
 					nativeInstrumentId: instId,
 					underlyingId: base,
-					unitScale: meta.unitScale,
+					unitScale: meta.unitScale ?? undefined,
 				}),
 				price,
 				bid,
@@ -965,9 +1032,12 @@ async function fetchOkxSnapshot(): Promise<RawVenueSnapshot> {
 				markPrice,
 				indexPrice,
 				basisBps,
-				openInterestBase,
-				openInterestUsd,
-				oiChange15mPct: rolling.oiChange15mPct,
+				openInterestBase: oi.openInterestBase,
+				openInterestUsd: oi.openInterestUsd,
+				oiChange15mPct: oi.oiChange15mPct,
+				oiAt: oi.oiAt,
+				oiWindowStartAt: oi.oiWindowStartAt,
+				oiBaseChange15mPct: oi.oiBaseChange15mPct,
 				freshness: {
 					quote: quoteFresh.state,
 					book: bookFresh.state,
@@ -989,7 +1059,8 @@ async function fetchOkxSnapshot(): Promise<RawVenueSnapshot> {
 		const health: VenueFeedHealth = {
 			exchange: "okx",
 			ok: rows.length > 0,
-			stale: oiRes.stale || markRes.stale || fundingRes.stale || !oiMap.size || !markMap.size || !fundingMap.size,
+			stale: oiRes.stale || markRes.stale || fundingRes.stale ||
+				!rows.some(row => row.openInterestUsd != null) || !markMap.size || !fundingMap.size,
 			coolingDown: isExchangeEndpointCoolingDown("ticker", "okx"),
 			symbolCount: rows.length,
 			fetchedAt: tickerRes.fetchedAt,
@@ -1131,9 +1202,12 @@ async function fetchGateSnapshot(): Promise<RawVenueSnapshot> {
 			const indexPrice = (useWsTick && wsOverlay?.indexPrice != null ? wsOverlay.indexPrice : num(item.index_price));
 			const totalSize = num(item.total_size);
 			const mult = meta.quantoMultiplier;
-			const refPx = markPrice ?? price;
+			// total_size belongs to the REST ticker. A newer WS price must not
+			// revalue a cached OI or move its timestamp.
+			const refPx = num(item.mark_price) ?? num(item.last) ?? 0;
 			const openInterestBase = totalSize !== null && totalSize >= 0 ? Number((totalSize * mult).toFixed(6)) : null;
 			const openInterestUsd = openInterestBase !== null && refPx > 0 ? Number((openInterestBase * refPx).toFixed(2)) : null;
+			const oi = openInterestMetrics("gate", contract, mult, restObservedAt, openInterestBase, openInterestUsd, now);
 			const amplitude24hPct =
 				high24h !== null && low24h !== null && low24h > 0
 					? Number((((high24h - low24h) / low24h) * 100).toFixed(2))
@@ -1145,8 +1219,8 @@ async function fetchGateSnapshot(): Promise<RawVenueSnapshot> {
 			const listedAtMs = meta?.listedAtMs ?? null;
 			const listedDays = listedAtMs ? Math.max(0, Math.floor((now - listedAtMs) / 86_400_000)) : null;
 
-			recordRollingPoint("gate", base, price, openInterestUsd, observedAt);
-			const rolling = computeRollingMetrics("gate", base, price, openInterestUsd, observedAt);
+			recordRollingPoint("gate", base, price, observedAt);
+			const rolling = computeRollingMetrics("gate", base, price, observedAt);
 			const quoteFresh = classifyFieldFreshness(observedAt, now, MAX_QUOTE_AGE_MS);
 			const bookFresh = classifyFieldFreshness(bookAt, now, MAX_QUOTE_AGE_MS);
 
@@ -1184,9 +1258,12 @@ async function fetchGateSnapshot(): Promise<RawVenueSnapshot> {
 				markPrice,
 				indexPrice,
 				basisBps: calcBasisBps(markPrice, indexPrice),
-				openInterestBase,
-				openInterestUsd,
-				oiChange15mPct: rolling.oiChange15mPct,
+				openInterestBase: oi.openInterestBase,
+				openInterestUsd: oi.openInterestUsd,
+				oiChange15mPct: oi.oiChange15mPct,
+				oiAt: oi.oiAt,
+				oiWindowStartAt: oi.oiWindowStartAt,
+				oiBaseChange15mPct: oi.oiBaseChange15mPct,
 				freshness: {
 					quote: quoteFresh.state,
 					book: bookFresh.state,

@@ -40,8 +40,10 @@ import {
 	isUsEquityPreWeekendWindow,
 } from "./tokenizedStockContractSession";
 import { isExternalObserveOnlyPosition } from "./externalPositionPolicy";
+import { equityRestingTimings } from "./equityRestingTimings";
 import {
 	type ExecutionClient,
+	type TokenizedStockRestingOrder,
 	type TokenizedStockContractPosition,
 	type TokenizedStockContractSide,
 	cancelTokenizedStockRestingOrder,
@@ -2690,6 +2692,7 @@ export async function runUsEquityPortfolioCycle(options: {
 		const candidate = snapshot.candidates.find((c) => c.symbol === proposal.plan.select!.symbol);
 		if (candidate && candidate.budget.ok) {
 			const entryStart = actions.length;
+			let pairFirst: TokenizedStockRestingOrder | undefined;
 			const timing: Pick<UsEquityCycleActionReceipt, "entryCheckMs" | "entryBlock"> = {};
 			const entryWindow = {
 				asOf: snapshot.asOf,
@@ -2738,6 +2741,7 @@ export async function runUsEquityPortfolioCycle(options: {
 					},
 					{ client: options.client as ExecutionClient | undefined, nowMs, entryWindow, peerMarginUsdt: xsecPeerMargin(batch, 0, openingXsecPairs) },
 				);
+				if (openingXsecPairs) pairFirst = res.order;
 				actions.push({
 					...timing,
 					type: "place_limit",
@@ -2834,6 +2838,10 @@ export async function runUsEquityPortfolioCycle(options: {
 							},
 							{ client: options.client as ExecutionClient | undefined, nowMs, entryWindow, peerMarginUsdt: xsecPeerMargin(batch, index, openingXsecPairs) },
 						);
+						if (openingXsecPairs) {
+							if (index % 2 === 0) pairFirst = extraRes.order;
+							else if (pairFirst && extraRes.order) equityRestingTimings.pair(pairFirst, extraRes.order);
+						}
 						actions.push({
 							...timing,
 							type: "place_limit",

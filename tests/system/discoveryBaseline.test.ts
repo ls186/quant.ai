@@ -76,6 +76,7 @@ try {
   };
   const standalone = async ()=>{
     const {batch,invoke}=captureBatch("standalone");
+    const phases: string[] = [];
     await runStandaloneBatch(async(markets,options)=>{
       assert.equal(options?.selectUniverse,true);
       assert.deepEqual(markets,[]);
@@ -83,7 +84,8 @@ try {
       const selected=view.symbols.map(symbol=>({symbol}));
       options?.onSelected?.(selected);
       return invoke(selected,options);
-    },()=>true);
+    },()=>true,{markPhase: name=>{ phases.push(name); }});
+    assert.deepEqual(phases, ["discoverySetup", "universeSelection", "strategyScan"]);
     assert.equal(batch.budgetMs,25000);
     assert.equal(batch.calls,1);
     return batch.markets.map(row=>row.symbol);

@@ -76,6 +76,25 @@
         }
     }
 
+    // Format the public summary only. Recovery requests must keep the original reason.
+    const haltMessages = {
+        equity_resting_emergency_stop_unconfirmed: '美股永续紧急平仓后，止损单待核验',
+        equity_resting_emergency_close_unconfirmed: '美股永续紧急平仓待核验',
+        equity_emergency_close_unconfirmed: '美股永续紧急平仓待核验',
+        equity_native_stop_quantity_conflict: '美股永续止损数量与持仓不一致',
+        equity_breakeven_reattach_failed: '美股永续保本止损恢复失败',
+        account_equity_floor_reached: '账户权益达到止损条件。',
+        account_max_loss_reached: '账户累计亏损达到上限。',
+        native_stop_verification_failed: '原生止损待核验',
+    };
+    function accountHaltLabel(reason, t) {
+        const [code, symbol] = String(reason || '').split(':', 2);
+        if (!Object.hasOwn(haltMessages, code)) return null;
+        const label = t(haltMessages[code]);
+        return code.startsWith('equity_') && symbol && /^[A-Z0-9._-]{1,32}$/.test(symbol)
+            ? label + ' · ' + symbol : label;
+    }
+
     function debounce(fn, delayMs = 280) {
         let timer = null;
         return function debounced(...args) {
@@ -1510,6 +1529,7 @@
 
     window.QuantUI = {
         escapeHtml,
+        accountHaltLabel,
         el,
         downloadBlob,
         formatTime,

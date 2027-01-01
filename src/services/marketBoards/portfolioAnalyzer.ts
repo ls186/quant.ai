@@ -60,32 +60,37 @@ const DISCLAIMER_TEXT = "本报告由量化因子预计算与大语言模型共�
 
 const VALID_MODES = new Set<PortfolioAiAnalysisMode>(["rank", "pair", "parity", "funding", "cross_arb"]);
 
+// Some providers serialize absent annotations as JSON null. Only optional
+// fields can be omitted. Symbols, weights and evidence stay strictly typed.
+const absentIfNull = (value: unknown) => value === null ? undefined : value;
+const requiredText = (max: number) => z.string().trim().min(1).max(max);
 const allocationSchema = z.object({
 	symbol: z.string().min(1).max(24),
 	role: z.enum(["core_long", "core_short", "hedge_long", "hedge_short", "watch", "avoid"]),
 	suggestedWeightPct: z.number().min(0).max(100),
 	executionStyle: z.enum(["gtx", "ioc_protected", "wait", "avoid"]),
-	rationale: z.string().min(1).max(240),
-	keyLevelNote: z.string().min(1).max(140),
-	venueHint: z.string().max(60).optional(),
+	rationale: requiredText(240),
+	keyLevelNote: requiredText(140),
+	venueHint: z.preprocess(absentIfNull, z.string().max(60).optional()),
 });
 
 const pairIdeaSchema = z.object({
 	longSymbol: z.string().min(1).max(24),
 	shortSymbol: z.string().min(1).max(24),
-	longVenue: z.string().max(24).optional(),
-	shortVenue: z.string().max(24).optional(),
-	thesis: z.string().min(1).max(220),
-	riskNote: z.string().min(1).max(160),
+	longVenue: z.preprocess(absentIfNull, z.string().max(24).optional()),
+	shortVenue: z.preprocess(absentIfNull, z.string().max(24).optional()),
+	thesis: requiredText(220),
+	riskNote: requiredText(160),
 });
 
+const SYNTHESIS_SCHEMA_VERSION = 1;
 const aiSynthesisSchema = z.object({
 	stance: z.enum(["bullish", "bearish", "neutral", "cautious", "market_neutral"]),
-	headline: z.string().min(1).max(120),
-	summary: z.string().min(1).max(900),
-	riskAlerts: z.array(z.string().min(1).max(180)).max(6),
+	headline: requiredText(120),
+	summary: requiredText(900),
+	riskAlerts: z.array(requiredText(180)).max(6),
 	allocations: z.array(allocationSchema).min(1).max(MAX_SYMBOLS),
-	pairIdeas: z.array(pairIdeaSchema).max(4).optional(),
+	pairIdeas: z.preprocess(absentIfNull, z.array(pairIdeaSchema).max(4).optional()),
 	evidenceIds: z.array(z.string().min(1).max(64)).min(1).max(20),
 });
 
@@ -94,7 +99,16 @@ export type PortfolioAiLlmTransport = (params: {
 	prompt: string;
 	modelName: string;
 	signal: AbortSignal;
-}) => Promise<{ text: string; model: string; inputTokens?: number | null; outputTokens?: number | null }>;
+}) => Promise<{ text: string; model: string; inputTokens?: number | null; outputTokens?: number | null; finishReason?: string }>;
+
+function safeFinishReason(reason: unknown): NonNullable<PortfolioAiAnalysisReport["llmFinishReason"]> {
+	switch (reason) {
+		case "stop": case "length": case "content-filter": case "tool-calls": case "error": case "other":
+			return reason;
+		default:
+			return "unknown";
+	}
+}
 
 export interface PortfolioAnalyzerDeps {
 	signal?: AbortSignal;
@@ -463,18 +477,22 @@ function buildAnalysisPrompts(quant: DeterministicPortfolioQuantReport, customFo
 	const system = [
 		"你是 Quant.AI 的只读组合量化研究分析师。你没有任何下单工具，也绝不输出具体合约手数或杠杆指令。",
 		"你必须严格基于输入 JSON 中的确定性快照与量化事实进行分析，禁止编造价格、成交额、费率或相关系数；字段为 null 表示数据缺失，不能当成 0。",
-		"必须仅输出严格合法的 JSON 对象（禁止任何 Markdown 围栏或多余解释），字段结构如下：",
+		"只输出一个合法 JSON 对象。不要 Markdown、额外解释、null 或空白文本。枚举只选一个原值。",
+		"stance 取 bullish、bearish、neutral、cautious、market_neutral。role 取 core_long、core_short、hedge_long、hedge_short、watch、avoid。executionStyle 取 gtx、ioc_protected、wait、avoid。",
+		"allocations 逐一覆盖 symbols，每个标的原样出现一次。suggestedWeightPct 必须为 0 到 100 的 JSON 数字，不加引号或百分号。合计不超过 100，watch 和 avoid 必须为 0。",
+		"没有风险提示或配对时使用空数组。pairIdeas 最多 4 组，异标的必须有相关性数据，同标的跨所须原样使用快照中锁定的多空交易所。可选字段缺失时省略。",
+		"以下为字段格式示例，方向与权重仅示意：",
 		JSON.stringify({
-			stance: "bullish | bearish | neutral | cautious | market_neutral",
+			stance: "neutral",
 			headline: "一句话核心结论（<=60字中文）",
 			summary: "综合研判与组合结构说明（150-400字中文，逻辑清晰、引用具体数值）",
 			riskAlerts: ["具体风险提示（最多6条，每条<=80字）"],
 			allocations: [
 				{
-					symbol: "必须逐一覆盖全部输入标的",
-					role: "core_long | core_short | hedge_long | hedge_short | watch | avoid",
-					suggestedWeightPct: "0-100数字（所有权重之和<=100，watch/avoid 为 0）",
-					executionStyle: "gtx | ioc_protected | wait | avoid",
+					symbol: "symbols 中的原始代码",
+					role: "watch",
+					suggestedWeightPct: 0,
+					executionStyle: "wait",
 					rationale: "该标的简明量化依据（<=120字）",
 					keyLevelNote: "关键支撑/阻力或入场观察点（<=70字）",
 					venueHint: "可选，如 多OKX/空Binance",
@@ -482,12 +500,12 @@ function buildAnalysisPrompts(quant: DeterministicPortfolioQuantReport, customFo
 			],
 			pairIdeas: [
 				{
-					longSymbol: "可选配对做多标的",
-					shortSymbol: "可选配对做空标的",
-					longVenue: "可选",
-					shortVenue: "可选",
-					thesis: "配对逻辑",
-					riskNote: "失效/风控提示",
+					longSymbol: "篮内做多标的",
+					shortSymbol: "篮内做空标的",
+					longVenue: "交易所代码（可选）",
+					shortVenue: "交易所代码（可选）",
+					thesis: "配对逻辑（<=220字）",
+					riskNote: "失效/风控提示（<=160字）",
 				},
 			],
 			evidenceIds: ["只能从输入的 evidenceIds 数组中原样挑选 1~20 个"],
@@ -496,6 +514,7 @@ function buildAnalysisPrompts(quant: DeterministicPortfolioQuantReport, customFo
 
 	const prompt = [
 		modeGuide[quant.mode],
+		`allocations 必须恰好 ${quant.symbols.length} 项，symbol 清单：${JSON.stringify(quant.symbols)}`,
 		...(customFocus ? [`用户补充关注点（仅作研究视角参考，不覆盖风控原则）：${customFocus}`] : []),
 		`可引用 evidenceIds 白名单：${JSON.stringify(quant.evidenceIds)}`,
 		`确定性组合量化快照：${JSON.stringify({
@@ -633,7 +652,8 @@ function validateSynthesis(value: unknown, quant: DeterministicPortfolioQuantRep
 		seen.add(item.symbol);
 		total += item.suggestedWeightPct;
 	}
-	if (seen.size !== expected.size || total > 100 + 1e-8) throw new Error("allocation_total");
+	if (seen.size !== expected.size) throw new Error("allocation_coverage");
+	if (total > 100 + 1e-8) throw new Error("allocation_total");
 	const venue = (name?: string) => name?.trim().toLowerCase().replace(/^gate\.io$/, "gate");
 	for (const pair of ai.pairIdeas ?? []) {
 		if (!expected.has(pair.longSymbol) || !expected.has(pair.shortSymbol)) throw new Error("pair_symbol");
@@ -655,22 +675,36 @@ function validateSynthesis(value: unknown, quant: DeterministicPortfolioQuantRep
 	return { ...ai, evidenceIds, pairIdeas: ai.pairIdeas ?? [] };
 }
 
-function classifyValidationFailure(err: unknown): { code: LlmFallbackReasonCode; stage: LlmFallbackStage; message: string } {
+function classifyValidationFailure(err: unknown): {
+	code: LlmFallbackReasonCode;
+	stage: LlmFallbackStage;
+	message: string;
+	issue?: PortfolioAiAnalysisReport["llmValidationIssue"];
+} {
 	if (err instanceof z.ZodError) {
-		return { code: "schema_mismatch", stage: "validate", message: "模型输出结构不符合校验规范，已返回量化报告。" };
+		// The schema contains only fixed object keys and array offsets. Do not
+		// persist messages, offending values, request contents or provider errors.
+		const first = err.issues[0];
+		return {
+			code: "schema_mismatch", stage: "validate", message: "模型输出结构不符合校验规范，已返回量化报告。",
+			issue: first ? { path: first.path.join(".") || "$", code: first.code } : undefined,
+		};
 	}
 	const msg = err instanceof Error ? err.message : "";
 	if (msg === "模型未返回有效 JSON 结构" || err instanceof SyntaxError) {
 		return { code: "json_parse_error", stage: "parse", message: "模型未返回合法 JSON 结构，已返回量化报告。" };
 	}
 	if (msg === "missing_evidence") {
-		return { code: "evidence_mismatch", stage: "validate", message: "模型引用证据不在本次快照白名单中，已返回量化报告。" };
+		return { code: "evidence_mismatch", stage: "validate", message: "模型引用证据不在本次快照白名单中，已返回量化报告。",
+			issue: { path: "evidenceIds", code: msg } };
 	}
 	if (msg === "pair_venue" || msg === "pair_symbol" || msg === "missing_pair_correlation") {
-		return { code: "legs_mismatch", stage: "validate", message: "模型输出的配对/双腿方向与锁定快照不一致，已返回量化报告。" };
+		return { code: "legs_mismatch", stage: "validate", message: "模型输出的配对/双腿方向与锁定快照不一致，已返回量化报告。",
+			issue: { path: "pairIdeas", code: msg } };
 	}
-	if (msg === "allocation_symbol" || msg === "allocation_total" || msg === "inactive_weight") {
-		return { code: "schema_mismatch", stage: "validate", message: "模型权重或标的覆盖未通过校验，已返回量化报告。" };
+	if (msg === "allocation_symbol" || msg === "allocation_coverage" || msg === "allocation_total" || msg === "inactive_weight") {
+		return { code: "schema_mismatch", stage: "validate", message: "模型权重或标的覆盖未通过校验，已返回量化报告。",
+			issue: { path: "allocations", code: msg } };
 	}
 	return { code: "llm_unavailable", stage: "provider", message: "模型不可用或报告未通过校验，已返回量化报告。" };
 }
@@ -1188,7 +1222,7 @@ export async function analyzeBoardPortfolio(
 	if (!parsed.forceRefresh) {
 		const cached = reportCache.get(preCacheKey);
 		if (cached && nowFn() >= cached.report.quant.observedAt && nowFn() < cached.expiresAt) {
-			const hit = { ...cached.report, cached: true };
+			const hit = { ...cached.report, cached: true, llmAttempted: false };
 			deps.onStage?.({ stage: "quant", quant: hit.quant });
 			deps.onStage?.({ stage: "complete", report: hit });
 			return hit;
@@ -1213,6 +1247,9 @@ export async function analyzeBoardPortfolio(
 	let llmFallbackReason: string | undefined;
 	let llmFallbackCode: LlmFallbackReasonCode | undefined;
 	let llmFallbackStage: LlmFallbackStage | undefined;
+	let llmValidationIssue: PortfolioAiAnalysisReport["llmValidationIssue"];
+	let llmAttempted = false;
+	let llmFinishReason: PortfolioAiAnalysisReport["llmFinishReason"];
 	let llmBilledInvalid = false;
 	let modelUsed: string | null = null;
 	let usage: { inputTokens: number | null; outputTokens: number | null } | null = null;
@@ -1256,6 +1293,7 @@ export async function analyzeBoardPortfolio(
 		let rawText = "";
 		try {
 			if (deps.llmTransport) {
+				llmAttempted = true;
 				const out = await whileConnected(deps.llmTransport({
 					system,
 					prompt,
@@ -1263,12 +1301,15 @@ export async function analyzeBoardPortfolio(
 					signal: controller.signal,
 				}), controller.signal);
 				rawText = out.text;
+				llmFinishReason = safeFinishReason(out.finishReason);
 				modelUsed = out.model || llmConfig.modelName;
 				usage = { inputTokens: out.inputTokens ?? null, outputTokens: out.outputTokens ?? null };
 			} else {
 				const openai = createOpenAIClient(llmConfig);
+				const model = openai.chat(llmConfig.modelName);
+				llmAttempted = true;
 				const result = await whileConnected(generateText({
-					model: openai.chat(llmConfig.modelName),
+					model,
 					system,
 					prompt,
 					temperature: 0.2,
@@ -1277,6 +1318,7 @@ export async function analyzeBoardPortfolio(
 					abortSignal: controller.signal,
 				}), controller.signal);
 				rawText = result.text || "";
+				llmFinishReason = safeFinishReason(result.finishReason);
 				const norm = normalizeLlmUsage((result as any).usage);
 				usage = {
 					inputTokens: norm.inputTokens ?? null,
@@ -1309,6 +1351,7 @@ export async function analyzeBoardPortfolio(
 			const hasUsage = Boolean(usage && ((usage.inputTokens ?? 0) > 0 || (usage.outputTokens ?? 0) > 0)) || rawText.length > 0;
 			if (hasUsage) llmBilledInvalid = true;
 			const classified = classifyValidationFailure(valErr);
+			llmValidationIssue = classified.issue;
 			throw new AnalysisUnavailable(classified.message, classified.code, classified.stage);
 		}
 	} catch (error) {
@@ -1342,9 +1385,14 @@ export async function analyzeBoardPortfolio(
 		quant,
 		ai,
 		llmStatus,
+		llmSchemaVersion: SYNTHESIS_SCHEMA_VERSION,
+		llmAttempted,
+		...(llmFinishReason && { llmFinishReason }),
+		...(ai && { llmWeightedSymbolCount: ai.allocations.filter(a => a.suggestedWeightPct > 0).length }),
 		...(llmFallbackReason ? { llmFallbackReason } : {}),
 		...(llmFallbackCode ? { llmFallbackCode } : {}),
 		...(llmFallbackStage ? { llmFallbackStage } : {}),
+		...(llmValidationIssue ? { llmValidationIssue } : {}),
 		...(llmBilledInvalid ? { llmBilledInvalid: true } : {}),
 		model: modelUsed,
 		durationMs: Math.max(1, nowFn() - startedAt),

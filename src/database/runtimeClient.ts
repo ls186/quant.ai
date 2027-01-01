@@ -8,6 +8,36 @@ import { acquireDatabaseWrite, databaseWriteKey } from "./writeCoordinator";
 export type { Client } from "@libsql/client";
 const logger = createLogger({ name: "database-contention", level: "info" });
 
+type LocalCall = "read" | "write" | "begin" | "commit" | "reconnect";
+
+/** Local driver invocation time only. Do not count queue waits, awaited promises
+ * or network calls as synchronous disk work. No SQL, arguments or paths retained. */
+export class DatabaseCallWindow {
+  private slowCallCount = 0;
+  private readonly recentSlowCalls: { operation: LocalCall; durationMs: number; at: string }[] = [];
+  constructor(private readonly now = () => performance.now()) {}
+
+  measure<T>(operation: LocalCall, run: () => T): T {
+    const start = this.now();
+    try { return run(); }
+    finally {
+      const durationMs = this.now() - start;
+      if (durationMs >= 100) {
+        this.slowCallCount++;
+        this.recentSlowCalls.push({ operation, durationMs: Math.round(durationMs), at: new Date().toISOString() });
+        if (this.recentSlowCalls.length > 8) this.recentSlowCalls.shift();
+      }
+    }
+  }
+
+  snapshot() {
+    return { slowCallCount: this.slowCallCount, recentSlowCalls: this.recentSlowCalls.map(item => ({ ...item })) };
+  }
+}
+
+const localCalls = new DatabaseCallWindow();
+export const getLocalDatabaseTimings = () => localCalls.snapshot();
+
 const STRIP_LEADING_SQL_COMMENTS_RE = /^(?:\s|--[^\r\n]*(?:\r?\n|$)|\/\*[\s\S]*?\*\/)*/;
 const SQL_COMMENTS_AND_STRINGS_RE = /--[^\r\n]*(?:\r?\n|$)|\/\*[\s\S]*?\*\/|'(?:''|[^'])*'/g;
 const SQL_COMMENTS_ONLY_RE = /--[^\r\n]*(?:\r?\n|$)|\/\*[\s\S]*?\*\//g;
@@ -104,7 +134,7 @@ export function createClient(config: Parameters<typeof createLibsqlClient>[0]): 
       : 1000;
   // Serialize each native attempt (not the retry delay or a detached transaction).
   // Otherwise reconnecting after one failure could close a concurrent operation's connection.
-  function attempt<T>(run: () => T | Promise<T>): Promise<T> {
+  function attempt<T>(operation: LocalCall, run: () => T | Promise<T>): Promise<T> {
     const pending = tail.then(async () => {
       if (client.closed) throw new Error("Database client is closed");
       if (!synchronousApplied) {
@@ -123,7 +153,7 @@ export function createClient(config: Parameters<typeof createLibsqlClient>[0]): 
           // Best-effort WAL autocheckpoint tuning; never disrupt callers.
         }
       }
-      try { return await run(); }
+      try { return await localCalls.measure(operation, run); }
       catch (error) {
         // libsql 0.5.22 can retain native statement state after BUSY, even when ROLLBACK
         // says no transaction is active. Never reuse that idle connection for another write.
@@ -145,15 +175,16 @@ export function createClient(config: Parameters<typeof createLibsqlClient>[0]): 
     if (/^(BEGIN|COMMIT|END|ROLLBACK|SAVEPOINT|RELEASE)\b/i.test(leadingSql)) {
       return Promise.reject(new Error("Use client.transaction() for transaction control so the database write reservation covers its lifetime"));
     }
-    const run = () => waitForLock("execute", timeoutMs, () => attempt(() => execute(...args)));
+    const read = isReadOnlySql(sql);
+    const run = () => waitForLock("execute", timeoutMs, () => attempt(read ? "read" : "write", () => execute(...args)));
     // Only unambiguous reads bypass the writer queue (SELECT/EXPLAIN, read-only WITH CTE, read-only PRAGMA).
     // All writes, mutating CTEs/PRAGMAs and unknown SQL conservatively reserve the writer queue.
-    return isReadOnlySql(sql) ? run() : writing("execute", run);
+    return read ? run() : writing("execute", run);
   }) as Client["execute"];
   client.transaction = async (mode?: TransactionMode) => {
     const release = mode === "read" ? () => {} : await acquireDatabaseWrite(writeKey, "transaction", timeoutMs);
     let tx: Awaited<ReturnType<Client["transaction"]>>;
-    try { tx = await waitForLock("transaction.begin", timeoutMs, () => attempt(() => transaction(mode))); }
+    try { tx = await waitForLock("transaction.begin", timeoutMs, () => attempt("begin", () => transaction(mode))); }
     catch (error) { release(); throw error; }
     const rollback = tx.rollback.bind(tx), close = tx.close.bind(tx);
     // A read transaction must not silently become an uncoordinated writer.
@@ -165,7 +196,7 @@ export function createClient(config: Parameters<typeof createLibsqlClient>[0]): 
     // Native exec finalizes a failed COMMIT; the driver's prepared COMMIT retains a busy
     // statement and can keep the database locked even after rollback/close until GC.
     tx.commit = async () => {
-      try { await waitForLock("transaction.commit", timeoutMs, () => tx.executeMultiple("COMMIT")); }
+      try { await waitForLock("transaction.commit", timeoutMs, () => localCalls.measure("commit", () => tx.executeMultiple("COMMIT"))); }
       finally { releaseIfClosed(); }
     };
     tx.rollback = async () => { try { await rollback(); } finally { releaseIfClosed(); } };
@@ -203,8 +234,8 @@ export function createClient(config: Parameters<typeof createLibsqlClient>[0]): 
   // Transaction statements and business callbacks are never retried.
   // Scripts may commit partially, so executeMultiple/migrate are serialized but never retried.
   const executeMultiple = client.executeMultiple.bind(client), migrate = client.migrate.bind(client);
-  client.executeMultiple = sql => writing("executeMultiple", () => attempt(() => executeMultiple(sql)));
-  client.migrate = stmts => writing("migrate", () => attempt(() => migrate(stmts)));
-  client.reconnect = () => attempt(reconnect);
+  client.executeMultiple = sql => writing("executeMultiple", () => attempt("write", () => executeMultiple(sql)));
+  client.migrate = stmts => writing("migrate", () => attempt("write", () => migrate(stmts)));
+  client.reconnect = () => attempt("reconnect", reconnect);
   return client;
 }

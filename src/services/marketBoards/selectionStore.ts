@@ -212,6 +212,29 @@ function rememberFrame(record: SelectionRecord, now: number) {
 	frameStore.set(record.selectionId, { record, expiresAt: now + FRAME_STORE_TTL_MS });
 }
 
+export function singleSelectionSummary(row: MarketBoardRow, board: MarketBoardQuery["board"], rank?: number): SelectionSnapshotSummary {
+	return {
+		symbol: row.symbol,
+		scope: row.exchange,
+		board,
+		assetClass: row.assetClass,
+		exchange: row.exchange,
+		price: row.price,
+		fundingRate: row.fundingRate,
+		fundingAnnualizedPct: row.fundingAnnualizedPct,
+		quoteVolume24h: row.quoteVolume24h,
+		oiAt: row.oiAt ?? undefined,
+		oiWindowStartAt: row.oiWindowStartAt,
+		openInterestBase: row.oiAt != null ? row.openInterestBase : undefined,
+		openInterestUsd: row.oiAt != null ? row.openInterestUsd : undefined,
+		oiBaseChange15mPct: row.oiBaseChange15mPct,
+		oiChange15mPct: row.oiAt != null ? row.oiChange15mPct : undefined,
+		spreadBps: row.spreadBps,
+		observedAt: row.observedAt,
+		rank,
+	};
+}
+
 export function registerSingleRowSelection(
 	row: MarketBoardRow,
 	query: MarketBoardQuery,
@@ -229,20 +252,7 @@ export function registerSingleRowSelection(
 			unitScale: 1,
 		});
 	const candidateKey = buildSingleCandidateKey(row, "neutral");
-	const summary: SelectionSnapshotSummary = {
-		symbol: row.symbol,
-		scope: row.exchange,
-		board: query.board,
-		assetClass: row.assetClass,
-		exchange: row.exchange,
-		price: row.price,
-		fundingRate: row.fundingRate,
-		fundingAnnualizedPct: row.fundingAnnualizedPct,
-		quoteVolume24h: row.quoteVolume24h,
-		spreadBps: row.spreadBps,
-		observedAt: row.observedAt,
-		rank,
-	};
+	const summary = singleSelectionSummary(row, query.board, rank);
 	const selectionId = computeSelectionId(candidateKey, filterHash, summary, [
 		instrumentRef, row.bid, row.ask, row.bookAt, row.fundingAt, row.nextFundingTimeMs,
 		row.fundingIntervalHours, row.priceChange5m, row.priceChange15m, row.priceChange1h, row.priceChange24h,

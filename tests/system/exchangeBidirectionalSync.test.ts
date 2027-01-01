@@ -147,6 +147,12 @@ async function main() {
     args: [`${nativeTakeProfitPrefix}ETH_USDT:long`, JSON.stringify({ id: "tp-old-1", price: 3400, contract: "ETH_USDT", side: "long", environment: envId }), new Date().toISOString()],
   });
 
+  // Pin the pre-edit protection target to 2900 independently of the current
+  // disaster-stop profile. The user's replacement at 2850 is genuinely wider.
+  await db.execute({
+    sql: "UPDATE positions SET intent_note=? WHERE position_uid='uid-eth-1'",
+    args: [JSON.stringify({ manualProtection: { source: "dashboard_manual", stopLoss: 2900 } })],
+  });
   // 用户在币安 App 删旧重建为更宽止损 2850 与新止盈 3550
   let ethExStop: any = stopDetails("ETH_USDT", "sl-user-new-99", "long", 2850);
   let ethExTp: any = { id: "tp-user-new-88", contract: "ETH_USDT", side: "long", triggerPrice: 3550, active: true };
@@ -155,7 +161,11 @@ async function main() {
   const ethClient: any = {
     getPositions: async () => [{ contract: "ETH_USDT", size: 1, positionSide: "long", entryPrice: 3000, markPrice: 3050, liqPrice: 2000, unrealisedPnl: 50, leverage: 2 }],
     getContractInfo: async () => ({ priceTick: 0.01, quantoMultiplier: 1 }),
-    getProtectiveStop: async (_c: string, id: string) => (ethExStop?.id === id ? ethExStop : null),
+    // A replacement requires explicit terminal evidence for the old order.
+    // A missing lookup alone must keep the previous protection under review.
+    getProtectiveStop: async (_c: string, id: string) => id === "sl-old-1"
+      ? stopDetails("ETH_USDT", id, "long", 2900, false)
+      : (ethExStop?.id === id ? ethExStop : null),
     findProtectiveStop: async () => ethExStop,
     placeProtectiveStop: async () => { ethReplacedStop++; return "unexpected"; },
     cancelProtectiveStop: async () => {},

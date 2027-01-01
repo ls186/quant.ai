@@ -144,6 +144,12 @@ export interface SelectionSnapshotSummary {
 	fundingAnnualizedPct?: number | null;
 	minLegVolume24h?: number | null;
 	quoteVolume24h?: number | null;
+	openInterestBase?: number | null;
+	openInterestUsd?: number | null;
+	oiAt?: number;
+	oiWindowStartAt?: number | null;
+	oiChange15mPct?: number | null;
+	oiBaseChange15mPct?: number | null;
 	spreadBps?: number | null;
 	liquidityGrade?: "A" | "B" | "C";
 	settlementMismatch?: boolean;
@@ -255,7 +261,13 @@ export interface MarketBoardRow {
 	basisBps: number | null;
 	openInterestBase?: number | null;
 	openInterestUsd: number | null;
+	/** Actual OI sample times, independent of quote updates. */
+	oiAt?: number | null;
+	oiWindowStartAt?: number | null;
+	/** USD notional change used by the original formula field. */
 	oiChange15mPct: number | null;
+	/** Quantity change in units of instrumentRef.underlyingId. */
+	oiBaseChange15mPct?: number | null;
 	freshness?: {
 		quote: "live" | "delayed" | "stale" | "unavailable";
 		book: "live" | "delayed" | "stale" | "unavailable";
@@ -342,6 +354,15 @@ export interface VenueFeedHealth {
 	fetchedAt: number | null;
 	fundingFetchedAt: number | null;
 	oiFetchedAt: number | null;
+	/** Last normalized crypto snapshot. The top-N sampler has a separate pool. */
+	oiCoverage?: {
+		at: number;
+		denominatorCount: number;
+		currentUsdCount: number;
+		currentBaseCount: number;
+		usdChange15mCount: number;
+		baseChange15mCount: number;
+	};
 	error: string | null;
 }
 
@@ -589,6 +610,14 @@ export interface PortfolioAiAnalysisReport {
 	llmFallbackReason?: string;
 	llmFallbackCode?: LlmFallbackReasonCode;
 	llmFallbackStage?: LlmFallbackStage;
+	/** Older saved reports have no diagnostic fields. Cache hits never call the model. */
+	llmSchemaVersion?: number;
+	llmAttempted?: boolean;
+	llmFinishReason?: "stop" | "length" | "content-filter" | "tool-calls" | "error" | "other" | "unknown";
+	/** A valid all-watch report has zero positive weights. Omitted for rejected output. */
+	llmWeightedSymbolCount?: number;
+	/** First failed schema field or semantic check. Never contains raw model text. */
+	llmValidationIssue?: { path: string; code: string };
 	llmBilledInvalid?: boolean;
 	storageFailed?: boolean;
 	model: string | null;

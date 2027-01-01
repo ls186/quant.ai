@@ -1,5 +1,6 @@
 import { ACCOUNT_HISTORY_SQL, SYSTEM_CONFIG_SQL } from "./schema";
 import type { Client } from "@libsql/client";
+import type { MigrationDefinition } from "./migrations";
 import { bindRuntimeOwner, checkExecutionOwner, executionInventoryQueries, executionIdentity, type QuantEnvironment } from "../quant/environment";
 import { exchangeDecimal } from "../utils/exchangeDecimal";
 
@@ -41,6 +42,22 @@ export const unresolvedHistory = `(environment IS NULL OR
     ('gate:testnet:', 'gate:live:', 'okx:testnet:', 'okx:live:', 'binance:testnet:', 'binance:live:')
   OR substr(environment, -24) GLOB '*[^0-9a-f]*')`;
 
+// Keep these indexes local to the risk queries. A generic environment prefix
+// makes SQLite sort the whole ledger for unrelated id/julianday LIMIT reads
+// before ANALYZE. MAX already ignores nulls, including on legacy schemas.
+export const accountHistoryStatsIndexesMigration: MigrationDefinition = {
+  id: "20270101_account_history_risk_indexes",
+  description: "账户历史按环境索引峰值、首笔权益及归属异常记录",
+  checksum: "account-history-risk-indexes:v1",
+  async up(db) {
+    await db.execute(`CREATE INDEX IF NOT EXISTS idx_account_history_env_peak
+      ON account_history(environment,CAST(total_value AS REAL)) WHERE CAST(total_value AS REAL) IS NOT NULL`);
+    await db.execute(`CREATE INDEX IF NOT EXISTS idx_account_history_env_time
+      ON account_history(environment,unixepoch(timestamp),id,total_value) WHERE CAST(total_value AS REAL)>0`);
+    await db.execute(`CREATE INDEX IF NOT EXISTS idx_account_history_unresolved ON account_history(environment) WHERE ${unresolvedHistory}`);
+  },
+};
+
 export async function readAccountHistoryStats(db: HistoryDb, env: QuantEnvironment) {
   if (env.account === "unconfigured") return { unresolved: true, baseline: null, peak: null };
   if (!await hasEnvironment(db)) {
@@ -49,7 +66,8 @@ export async function readAccountHistoryStats(db: HistoryDb, env: QuantEnvironme
   // Recorder timestamps have second precision. Break same-second ties by insertion id, including ISO millisecond seeds.
   const result = await db.execute({
     sql: `SELECT
-      (SELECT MAX(CAST(total_value AS REAL)) FROM account_history WHERE environment = ?) AS peak,
+      (SELECT MAX(CAST(total_value AS REAL)) FROM account_history
+        WHERE environment = ? AND CAST(total_value AS REAL) IS NOT NULL) AS peak,
       (SELECT total_value FROM account_history WHERE environment = ? AND CAST(total_value AS REAL)>0
         ORDER BY unixepoch(timestamp), id LIMIT 1) AS baseline,
       EXISTS(SELECT 1 FROM account_history WHERE ${unresolvedHistory}) AS unresolved,

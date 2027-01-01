@@ -1,3 +1,11 @@
+type PhaseTimes = Record<string, number>;
+type TaskOverrun = {
+	finishedAt: string;
+	durationMs: number;
+	intervalMs: number;
+	phaseMs?: PhaseTimes;
+};
+
 export type SerialTaskSchedulerStatus = {
 	name: string;
 	intervalMs: number;
@@ -6,8 +14,10 @@ export type SerialTaskSchedulerStatus = {
 	runCount: number;
 	skippedRuns: number;
 	overrunCount: number;
-    scheduleDelayP95Ms:number|null;
-    scheduleSamples:number;
+	scheduleDelayP95Ms: number | null;
+	scheduleSamples: number;
+	lastPhaseMs?: PhaseTimes;
+	lastOverrun?: TaskOverrun;
 	errorCount: number;
 	lastStartedAt: string | null;
 	lastFinishedAt: string | null;
@@ -44,7 +54,10 @@ export class SerialTaskScheduler {
 	private runCount = 0;
 	private skippedRuns = 0;
 	private overrunCount = 0;
-    private delays:number[]=[];
+	private delays: number[] = [];
+	private phase: { name: string; startedAt: number; elapsed: PhaseTimes } | undefined;
+	private lastPhaseMs: PhaseTimes | undefined;
+	private lastOverrun: TaskOverrun | undefined;
 	private errorCount = 0;
 	private lastStartedAt: string | null = null;
 	private lastFinishedAt: string | null = null;
@@ -97,6 +110,22 @@ export class SerialTaskScheduler {
 		return this.runOnce(true);
 	}
 
+	/** Fixed stage names only. No extra work or timers for tasks without stages. */
+	markPhase(name: string): void {
+		if (!this.running) return;
+		const now = Date.now();
+		const elapsed = this.finishPhase(now) ?? {};
+		this.phase = { name, startedAt: now, elapsed };
+	}
+
+	private finishPhase(now: number): PhaseTimes | undefined {
+		if (!this.phase) return;
+		const { name, startedAt, elapsed } = this.phase;
+		elapsed[name] = (elapsed[name] ?? 0) + Math.max(0, now - startedAt);
+		this.phase = undefined;
+		return elapsed;
+	}
+
 	getStatus(): SerialTaskSchedulerStatus {
 		return {
 			name: this.name,
@@ -106,8 +135,13 @@ export class SerialTaskScheduler {
 			runCount: this.runCount,
 			skippedRuns: this.skippedRuns,
 			overrunCount: this.overrunCount,
-            scheduleSamples:this.delays.length,
-            scheduleDelayP95Ms:[...this.delays].sort((a,b)=>a-b)[Math.ceil(.95*this.delays.length)-1]??null,
+			scheduleSamples: this.delays.length,
+			scheduleDelayP95Ms: [...this.delays].sort((a, b) => a - b)[Math.ceil(.95 * this.delays.length) - 1] ?? null,
+			...(this.lastPhaseMs && { lastPhaseMs: { ...this.lastPhaseMs } }),
+			...(this.lastOverrun && { lastOverrun: {
+				...this.lastOverrun,
+				...(this.lastOverrun.phaseMs && { phaseMs: { ...this.lastOverrun.phaseMs } }),
+			} }),
 			errorCount: this.errorCount,
 			lastStartedAt: this.lastStartedAt,
 			lastFinishedAt: this.lastFinishedAt,
@@ -157,9 +191,17 @@ export class SerialTaskScheduler {
 			this.lastError = formatError(error);
 			this.onError?.(error);
 		} finally {
-			this.lastDurationMs = Date.now() - startedAt;
-			if (this.lastDurationMs > this.intervalMs) this.overrunCount++;
-			this.lastFinishedAt = new Date().toISOString();
+			const finished = Date.now();
+			this.lastDurationMs = finished - startedAt;
+			this.lastFinishedAt = new Date(finished).toISOString();
+			this.lastPhaseMs = this.finishPhase(finished);
+			if (this.lastDurationMs > this.intervalMs) {
+				this.overrunCount++;
+				this.lastOverrun = {
+					finishedAt: this.lastFinishedAt, durationMs: this.lastDurationMs, intervalMs: this.intervalMs,
+					...(this.lastPhaseMs && { phaseMs: this.lastPhaseMs }),
+				};
+			}
 			this.running = false;
 			if (!this.stopped) this.schedule(this.nextDelay());
 		}

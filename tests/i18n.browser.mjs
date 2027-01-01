@@ -9,6 +9,8 @@ const errors = [];
 const logins = [];
 const writes = [];
 let diagnosticReads = 0;
+let accountHalt;
+const pendingStop = 'equity_resting_emergency_stop_unconfirmed:NVDAUSDT:fixture-position';
 function diagnosticsFixture() {
     const now = Date.now(), at = new Date(now).toISOString();
     const pending = {trades:1, wins:0, verifiedTrades:0, pendingTrades:1, winRatePct:null, profitFactor:null,
@@ -22,7 +24,8 @@ function diagnosticsFixture() {
         telemetry:{elP95Ms:12.8,elMaxMs:78,elMeanMs:4.1,rssMb:128,heapUsedMb:82,uptimeSeconds:3720,
             restOk:200,restFailures:0,restErrorRatePct:0,commit:'abcde12',builtAt:at,startedAt:new Date(now-3720000).toISOString()},
         positionsProtection:[],recentIncidents:[],
-        checks:[{id:'account_snapshot',label:'账户快照',status:'ok',message:'OK',recovery:''}],
+        checks:[{id:'account_snapshot',label:'账户快照',status:'ok',message:'OK',recovery:''},
+            {id:'safety_mode',label:'账户安全状态',status:'blocked',message:pendingStop,recovery:''}],
         channels:[
             {...channel,id:'midterm_4h',label:'4H 中长线直通引擎',mode:'4H',status:'ok',statusText:'在线 · 在持 1 笔',
                 navTab:'tab-quant',openPositions:1,perf7d:pending,
@@ -88,6 +91,13 @@ try {
         }
         if (url.pathname === '/api/system/mode') return route.fulfill({json: {
             success:true, mode:'trading_loop', tradingLoopsEnabled:true,
+        }});
+        if (accountHalt && url.pathname === '/api/config/quick/overview') return route.fulfill({json:{
+            success:true, runtimeContext:{accountHaltReason:accountHalt.reason},engines:{safetyMode:'pause_new_positions'},
+            findings:[{id:'active_account_halt',severity:'error',title:'当前存在活跃账户熔断',detail:accountHalt.reason}],
+        }});
+        if (accountHalt && url.pathname === '/api/ops/safety-status') return route.fulfill({json:{
+            success:true, accountHalt, effectiveSafetyMode:'pause_new_positions',accountRisk:{lossLocked:false},dataQuality:{ok:true},
         }});
         if (url.pathname === '/api/ops/safety-status') return route.fulfill({ json: {
             mode:'trading_loop', tradingLoopsEnabled:true, tradingLoop:{tradingLoopScheduled:true},
@@ -339,6 +349,48 @@ try {
     assert.ok(await page.locator('#ops-safety-mode').evaluate(el => el.classList.contains('is-danger')));
     assert.equal(await text('#login-btn'), '退出');
     assert.equal(await text('#overview-title'), '交易总览');
+    {
+        const before = writes.length;
+        accountHalt = {reason:pendingStop, closeRequired:false,triggeredAt:'2026-12-30T00:12:34Z'};
+        const refreshSafety = () => page.evaluate(async () => {
+            window.monitor._requestCache.delete('ops-safety-status');
+            await window.monitor.loadOpsSafetyStatus();
+        });
+        await refreshSafety();
+        await page.evaluate(() => window.ConfigQuickCopilot.refresh());
+        await page.evaluate(() => document.getElementById('account-halt-recover-btn').click());
+        await page.waitForFunction(() => !document.getElementById('account-halt-recover-panel').hidden);
+        const lock = page.locator('#ops-loss-lock-status');
+        assert.ok(await lock.evaluate(el => el.classList.contains('is-danger') && !el.classList.contains('is-ok')));
+        for (const locale of ['zh-CN','en-US','zh-CN']) {
+            await account.selectOption(locale);
+            for (const selector of ['#overview-risk-reason','#ops-loss-lock-status','#qs-engine-pills','#qs-health-list','#account-halt-recover-state']) {
+                const msg = await text(selector);
+                assert.match(msg,locale==='zh-CN'?/紧急平仓后.*止损单待核验/:/Verify the stop order after the emergency close/i,selector);
+                assert.match(msg,/NVDAUSDT/);
+                assert.doesNotMatch(msg,/equity_resting_|fixture-position/);
+            }
+            assert.equal(await lock.getAttribute('title'),await lock.textContent());
+            assert.match(await lock.textContent(),/2026-12-30T00:12:34Z/);
+            assert.ok((await text('#account-halt-recover-raw')).includes(pendingStop));
+            assert.equal(await page.locator('#account-halt-recover-ack').isChecked(),false);
+        }
+        await page.evaluate(() => document.getElementById('account-halt-recover-cancel').click());
+        accountHalt = {...accountHalt,reason:'equity_resting_emergency_close_unconfirmed:AAPLUSDT:fixture-close'};
+        await refreshSafety();
+        assert.match(await text('#overview-risk-reason'),/紧急平仓待核验.*AAPLUSDT/);
+        assert.doesNotMatch(await text('#overview-risk-reason'),/平仓后/);
+        accountHalt = undefined;
+        await refreshSafety();
+        await account.selectOption('en-US');
+        assert.doesNotMatch(await lock.textContent(),/AAPL|NVDA|emergency close|equity_resting_/i);
+        assert.match(await lock.textContent(), /Account drawdown 12\.30%, new positions paused/);
+        assert.equal(await lock.getAttribute('title'), await lock.textContent());
+        assert.ok(await lock.evaluate(el => el.classList.contains('is-danger') && !el.classList.contains('is-ok')));
+        await account.selectOption('zh-CN');
+        assert.match(await lock.textContent(), /账户回撤 12\.30%，暂停开新仓/);
+        assert.equal(writes.length,before,'Inspecting a halt and changing locale must not write or recover');
+    }
     assert.equal(await page.evaluate(() => sessionStorage.getItem('auth_token')), 'mock-session');
     await page.evaluate(()=>window.monitor.loadLogsData());
     assert.match(await text('#decision-content'),/组合决策/);
@@ -438,6 +490,9 @@ try {
                     }
                     assert.equal(await channels.locator('details[open]').count(),2);
                     const english = locale === 'en-US';
+                    const check = await text('#diagnostics-checks');
+                    assert.match(check,english?/Verify the stop order after the emergency close/i:/紧急平仓后.*止损单待核验/);
+                    assert.doesNotMatch(check,/equity_resting_|fixture-position/);
                     const body = await channels.innerText();
                     assert.deepEqual(await channels.locator('.diag-pending').allTextContents(),
                         Array(2).fill(english ? 'Pending verification' : '净额待核验'));

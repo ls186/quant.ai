@@ -191,6 +191,8 @@ function initializeRiskCoordinator(manual = false) {
   accountSafetyScheduler = coordinatorScheduler({
     name: "account-safety", intervalMs: 5000,
     task: async () => {
+      const timing = accountSafetyScheduler;
+      timing?.markPhase("ownerAndHalt");
       const cli = createClient({ url: process.env.DATABASE_URL || "file:./.voltagent/trading.db" });
       try {
         const environment = quantEnvironment().id;
@@ -198,6 +200,7 @@ function initializeRiskCoordinator(manual = false) {
         const storedHalt = await getAccountHalt(cli);
         let halt = storedHalt;
         if (!halt?.closeRequired || isNativeLegHalt(halt)) try {
+          timing?.markPhase("accountRead");
           const accountSnapshot = await readEntryEvidence(cli, () => createExchangeClient().getFuturesAccount()).catch(error => {
             // A failed refresh invalidates the prior admission and recording evidence.
             latestSafetyAccount = null;
@@ -205,8 +208,10 @@ function initializeRiskCoordinator(manual = false) {
             latestAccount = null;
             throw error; // Scheduler reports the failure and retries next tick.
           });
+          timing?.markPhase("ownerRecheck");
           await checkExecutionOwner(cli, environment);
           latestSafetyAccount = { data: accountSnapshot, fetchedAt: Date.now(), environment };
+          timing?.markPhase("riskCheck");
           const checked = await inspectAndApplyAccountSafety(cli, accountSnapshot);
           latestRiskEnvironment = environment;
           latestLiveAccountRisk = checked.risk;
@@ -216,6 +221,7 @@ function initializeRiskCoordinator(manual = false) {
             logger.warn("账户权益或历史归属未核实，禁止增仓，暂停净值与回撤更新，下一轮重查");
           }
         } catch (error) {
+          timing?.markPhase("failureCheck");
           latestSafetyAccount = null;
           latestLiveAccountRisk = null;
           latestAccount = null;
@@ -225,6 +231,7 @@ function initializeRiskCoordinator(manual = false) {
           logger.warn({error}, "账户证据不可用，保留既有降险范围并在下一轮重查");
         }
         if (halt?.closeRequired) {
+          timing?.markPhase("reduction");
           const { closeAllPositions } = await import("./tradingLoop");
           await closeAllPositions(halt.reason, halt);
         }
@@ -358,7 +365,10 @@ function initializeRiskCoordinator(manual = false) {
     name: "resting-limit-orders",
     intervalMs: 5 * 1000,
     task: async () => {
+      const timing = restingLimitScheduler;
+      timing?.markPhase("cryptoOrders");
       await syncLlmRestingOrders({ liveAccountRisk: getLatestLiveAccountRisk() });
+      timing?.markPhase("equityOrders");
       try {
         const { isTokenizedStockModuleEnabled } = await import("../config/tokenizedStockModule");
         if (isTokenizedStockModuleEnabled()) {
@@ -373,6 +383,7 @@ function initializeRiskCoordinator(manual = false) {
       } catch (eqErr) {
         logger.warn(`美股被动限价挂单后台巡检失败: ${String(eqErr)}`);
       }
+      timing?.markPhase("portfolioRecovery");
       const {recoverPortfolio}=await import("../portfolio/recovery");
       const {executionAvailable}=await import("../portfolio/reservation");
       if(executionAvailable()){
@@ -416,6 +427,8 @@ function initializeRiskCoordinator(manual = false) {
     name: "multi-quant-standalone",
     intervalMs: 15 * 1000,
     task: async () => {
+      const timing = multiQuantStandaloneScheduler;
+      timing?.markPhase("eligibility");
       const ticket=sharedDiscovery()?quantScans.capture("standalone"):undefined;
       if (!(await isTradingLoopsEnabled().catch(() => false))) return;
       const { getMarketScanner } = await import("../scanner/marketScanner");
@@ -423,11 +436,11 @@ function initializeRiskCoordinator(manual = false) {
         if(!ticket || getMarketScanner().isPrimaryScanner()) return;
         const batchId=quantScans.nextBatch();
         await runStandaloneBatch((markets,options)=>quantScans.trigger("standalone",batchId,ticket,
-          markets,options?.marketReadBudgetMs??25000,options),()=>running && !getMarketScanner().isPrimaryScanner());
+          markets,options?.marketReadBudgetMs??25000,options),()=>running && !getMarketScanner().isPrimaryScanner(), timing);
         return;
       }
       if (getMarketScanner().ownsQuantScan()) return;
-      await runStandaloneBatch(runMultiQuant, () => running && !getMarketScanner().ownsQuantScan());
+      await runStandaloneBatch(runMultiQuant, () => running && !getMarketScanner().ownsQuantScan(), timing);
     },
     onError: (error) => logger.warn(`独立多策略量化扫描失败: ${String(error)}`),
   });
@@ -747,11 +760,18 @@ registerAdvancedReload("risk-observation-interval", updates => () => {
 
 
 /** The scheduler retains the loop and ownership checks. No default execution callback. */
-export async function runStandaloneBatch(invoke: typeof runMultiQuant, isCurrent:()=>boolean) {
+export async function runStandaloneBatch(
+  invoke: typeof runMultiQuant,
+  isCurrent: () => boolean,
+  timing?: Pick<SerialTaskScheduler, "markPhase"> | null,
+) {
+  timing?.markPhase("discoverySetup");
   const trace = await beginDiscovery("standalone", 25_000);
+  timing?.markPhase("universeSelection");
   const dispatch=()=>invoke([], {
     selectUniverse:true,
     onSelected:(markets,pool)=>{
+      timing?.markPhase("strategyScan");
       trace?.compare(markets,()=>pool?.members.map(({symbol})=>({symbol})) ?? [], {}, markets, pool?.snapshotId);
       trace?.dispatch("standalone",25_000,markets);
     },

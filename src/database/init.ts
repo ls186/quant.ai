@@ -22,7 +22,7 @@ import {isPolicyKey} from "../system/policyKeys";
  */
 import "dotenv/config";
 import { quantEnvironment } from "../quant/environment";
-import { configuredInitialBalance, seedConfiguredAccountHistory } from "./accountHistorySeed";
+import { accountHistoryStatsIndexesMigration, configuredInitialBalance, seedConfiguredAccountHistory } from "./accountHistorySeed";
 import type { Client, InStatement } from "@libsql/client";
 import { createClient } from "./runtimeClient";
 import { ensureDatabaseWal } from "./wal";
@@ -354,6 +354,7 @@ async function performDatabaseInitialization() {
     });
 
     await runMigration(client, chronologicalIndexesMigration);
+    await runMigration(client, accountHistoryStatsIndexesMigration);
     // Bootstrap creates the covering indexes first. Keep any customized indexes intact.
     await runMigration(client, {
       id: "20261214_history_prefix_indexes",

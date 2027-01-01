@@ -1,6 +1,8 @@
 import "./helpers/offlineTrading.mjs";
 import "./helpers/verifiedBinance";
 import { bindRuntimeOwner } from "../../src/quant/environment";
+import type { ExecutionFill } from "../../src/services/executionFills";
+import { ProtectiveStopTriggerCrossedError } from "../../src/services/protectiveStopConflict";
 import assert from "node:assert/strict";
 import { createClient } from "@libsql/client";
 
@@ -210,7 +212,7 @@ try {
 			];
 		},
 		placeProtectiveStop: async (contract: string, side: "long" | "short", triggerPrice: number) => {
-			if (failNextStop) throw new Error("fixture: native stop rejected");
+			if (failNextStop) throw new ProtectiveStopTriggerCrossedError("Binance -2021");
 			const id = `algo-sl-${++stopSeq}`;
 			stops.set(id, { id, contract, side, triggerPrice, status: "open" });
 			return id;
@@ -370,7 +372,133 @@ try {
 	);
 	assert.equal(failedStopOpen.success, false, "Failed native stop must return failure");
 	assert.equal(exchangeQty, 0, "Emergency protective close must flatten exchange position when native stop fails");
+
+	// Resting fills settle under a symbol lock. A failed stop must still use
+	// the existing reduce-only close path without recursively taking that lock.
+	const gtxId = "eqr00000000000000000001";
+	const at = new Date(fixedNow).toISOString();
+	await db.execute({
+		sql: `INSERT INTO tokenized_stock_resting_orders
+			(id,order_id,environment,execution_mode,symbol,contract,side,limit_price,quantity,leverage,margin_usdt,
+			notional_usdt,stop_loss,invalidation_price,runaway_price,ttl_minutes,expires_at,source,status,created_at,updated_at)
+			VALUES (?,'gtx-stop-fail',?,'testnet','NVDAUSDT','NVDA_USDT','long',190,0.5,2,47.5,95,184.5,185,199,60,?,'test','open',?,?)`,
+		args: [gtxId, envId, new Date(fixedNow + 3600000).toISOString(), at, at],
+	});
+	exchangeQty = 0.5;
+	orders.set("gtx-stop-fail", { id: "gtx-stop-fail", req: { clientOrderId: gtxId, contract: "NVDA_USDT", size: 0.5 } });
+	const priorSequence = orderSeq;
+	const failedGtx = await tradingService.syncTokenizedStockRestingOrders({ client: execClient, nowMs: fixedNow, onlyId: gtxId });
+	assert.equal(exchangeQty, 0, "A verified terminal GTX fill must not defeat its own emergency stop-failure close");
+	assert.equal(orderSeq, priorSequence + 1);
+	assert.equal(orders.get(`ord-${orderSeq}`)?.req.reduceOnly, true);
+	assert.equal(failedGtx.actions[0]?.action, "error");
+	assert.match(failedGtx.actions[0]?.detail ?? "", /已触发紧急平仓/);
+	assert.equal(await getAccountHalt(db), null);
 	failNextStop = false;
+
+	// The stop may already exist when the first verification times out.
+	// After a confirmed emergency exit, never leave an untracked stop or
+	// remove someone else's protection. Unknown results keep risk paused.
+	const outcomes = [
+		"active", "gone", "wrong-id", "unreadable", "cancel-pending", "reopened", "lost-ack",
+		"wrong-price", "wrong-side", "triggering", "cancel-ack-lost", "lost-empty", "lost-terminal",
+	] as const;
+	for (const [index, outcome] of outcomes.entries()) {
+		const entryId = "eqr2" + String(index).padStart(2, "0") + "0".repeat(17);
+		const oid = "gtx-uncertain-" + index;
+		await db.execute({
+			sql: `INSERT INTO tokenized_stock_resting_orders
+				(id,order_id,environment,execution_mode,symbol,contract,side,limit_price,quantity,leverage,margin_usdt,
+				notional_usdt,stop_loss,invalidation_price,runaway_price,ttl_minutes,expires_at,source,status,created_at,updated_at)
+				SELECT ?,?,environment,execution_mode,symbol,contract,side,limit_price,quantity,leverage,margin_usdt,
+				notional_usdt,stop_loss,invalidation_price,runaway_price,ttl_minutes,expires_at,source,'open',created_at,updated_at
+				FROM tokenized_stock_resting_orders WHERE id=?`,
+			args: [entryId, oid, gtxId],
+		});
+		exchangeQty = 0.5;
+		const before = orderSeq;
+		orders.set(oid, { id: oid, req: { clientOrderId: entryId, contract: "NVDA_USDT", size: 0.5 } });
+		const sid = "92233720368547757" + String(index).padStart(2, "0");
+		const active = { id: sid, contract: "NVDA_USDT", side: "long" as const, active: true,
+			triggerPrice: 184.5, markPrice: true, stopMarket: true, closeAll: true, reduceOnly: true, expiresAt: null };
+		const canceled: string[] = [];
+		let submission = "", queried = "";
+		const result = await tradingService.syncTokenizedStockRestingOrders({
+			nowMs: fixedNow, onlyId: entryId, client: {
+				...execClient,
+				getPositions: async () => outcome === "reopened" && exchangeQty === 0
+					? [{ contract: active.contract, size: 1, positionSide: "LONG", leverage: 2, entryPrice: 190, markPrice: 192 }]
+					: execClient.getPositions(),
+				placeProtectiveStop: async (_name: string, _side: string, _price: number, clientId?: string) => {
+					submission = clientId || "";
+					if (outcome.startsWith("lost-")) throw Error("lost acknowledgement");
+					return sid;
+				},
+				getProtectiveStop: async () => {
+					if (outcome === "wrong-id") return { ...active, id: "someone-else" };
+					if (exchangeQty || outcome === "unreadable") throw Error("lookup unavailable");
+					if (outcome === "wrong-price") return { ...active, triggerPrice: 185 };
+					if (outcome === "wrong-side") return { ...active, side: "short" as const };
+					if (outcome === "triggering") return { ...active, active: false, unresolvedTrigger: true };
+					return outcome === "gone" || (canceled.length && outcome !== "cancel-pending")
+						? { ...active, active: false } : active;
+				},
+				// An empty list of open orders does not settle an ambiguous submission.
+				findProtectiveStop: async () => outcome === "lost-empty" ? null : { ...active, id: "someone-else" },
+				getProtectiveStopByClientId: async (_name: string, clientId: string) => {
+					queried = clientId;
+					return outcome === "lost-empty" ? null : { ...active, active: outcome !== "lost-terminal" };
+				},
+				cancelProtectiveStop: async (name: string, id: string) => {
+					canceled.push(name + "/" + id + "/" + exchangeQty);
+					if (outcome === "cancel-ack-lost") throw Error("lost cancellation acknowledgement");
+				},
+			},
+		});
+		assert.equal(result.actions[0]?.action, "error", outcome);
+		assert.equal(exchangeQty, 0);
+		assert.equal(orderSeq, before + 1);
+		assert.equal(orders.get(`ord-${orderSeq}`)?.req.reduceOnly, true);
+		assert.deepEqual(canceled, ["active", "cancel-pending", "cancel-ack-lost"].includes(outcome) ? ["NVDA_USDT/" + sid + "/0"] : [], outcome);
+		const halt = await getAccountHalt(db);
+		if (outcome === "active" || outcome === "gone" || outcome === "cancel-ack-lost" || outcome === "lost-terminal") {
+			assert.equal(halt, null);
+		} else {
+			assert.match(halt?.reason ?? "", /^equity_resting_emergency_stop_unconfirmed:/, outcome);
+			assert.equal(halt?.closeRequired, false);
+			await db.execute("DELETE FROM system_config WHERE key='safety:account_halt'"); // isolated fixture
+		}
+		if (outcome === "lost-empty" || outcome === "lost-terminal") {
+			assert.ok(submission);
+			assert.equal(queried, submission);
+		}
+	}
+
+	// Once the stop is verified, a failing optional TP adapter must never
+	// divert this position into the emergency stop-failure close.
+	const tpFailureId = "eqr10000000000000000002";
+	await db.execute({
+		sql: `INSERT INTO tokenized_stock_resting_orders
+			(id,order_id,environment,execution_mode,symbol,contract,side,limit_price,quantity,leverage,margin_usdt,
+			notional_usdt,stop_loss,take_profit,invalidation_price,runaway_price,ttl_minutes,expires_at,source,status,created_at,updated_at)
+			SELECT ?,'gtx-tp-fail',environment,execution_mode,symbol,contract,side,limit_price,quantity,leverage,margin_usdt,
+			notional_usdt,stop_loss,205,invalidation_price,runaway_price,ttl_minutes,expires_at,source,'open',created_at,updated_at
+			FROM tokenized_stock_resting_orders WHERE id=?`,
+		args: [tpFailureId, gtxId],
+	});
+	exchangeQty = 0.5;
+	orders.set("gtx-tp-fail", { id: "gtx-tp-fail", req: { clientOrderId: tpFailureId, contract: "NVDA_USDT", size: 0.5 } });
+	const failedTp = await tradingService.syncTokenizedStockRestingOrders({
+		client: { ...execClient, get placeNativeTakeProfit() { throw Error("fixture: optional TP unavailable"); } },
+		nowMs: fixedNow, onlyId: tpFailureId,
+	});
+	assert.equal(exchangeQty, 0.5, "TP failure must not close a protected position");
+	assert.equal(failedTp.settled, 1);
+	assert.equal(await getAccountHalt(db), null);
+	const protectedPosition = (await db.execute("SELECT position_id,native_stop_order_id FROM tokenized_stock_contract_positions WHERE status='OPEN'")).rows[0];
+	assert.equal(stops.get(String(protectedPosition.native_stop_order_id))?.status, "open");
+	assert((await tradingService.executeTokenizedStockContractClose({ positionId: String(protectedPosition.position_id) }, { client: execClient })).success);
+	assert.equal(exchangeQty, 0);
 
 	// 5. Live env gate check
 	setRuntimeConfigOverrides({
@@ -582,7 +710,7 @@ try {
 		[{...full, getProtectiveStop:async()=>({...withoutChild,unresolvedTrigger:true})},false],
 		[{...full, getProtectiveStop:async()=>({...withoutChild,active:true})},false],
 		[{...full, getProtectiveStop:async()=>withoutChild,getExecutionFills:async()=>[]},false],
-		[{...full, getExecutionFills:async()=>(await full.getExecutionFills()).map(f=>({...f,positionSide:"short" as const}))},false],
+		[{...full, getExecutionFills:async()=>(await full.getExecutionFills()).map((f: ExecutionFill)=>({...f,positionSide:"short" as const}))},false],
 		[{...full, getExecutionFills:async()=>{
 			const [half] = await stopClient(qty,qty/2).getExecutionFills();
 			return [half,half];

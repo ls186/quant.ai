@@ -339,12 +339,14 @@
       },
     ];
     if (ctx.accountHaltReason) {
-      pills.unshift({ label: '账户熔断', value: ctx.accountHaltReason, tone: 'error' });
+      pills.unshift({ label: '账户熔断', value: ctx.accountHaltReason, tone: 'error', halt: true });
     }
     for (const p of pills) {
       const node = make('span', 'qs-pill');
       if (p.tone) node.dataset.tone = p.tone;
-      node.append(make('span', '', `${p.label}：`), make('strong', '', p.value));
+      const value = make('strong', '', p.value);
+      if (p.halt) QuantI18n.bind(value, t => QuantUI.accountHaltLabel(p.value, t) || t(p.value));
+      node.append(make('span', '', `${p.label}：`), value);
       els.enginePills.append(node);
     }
   }
@@ -653,7 +655,14 @@
       const sevBadge = make('span', 'qs-badge', sevLabel);
       sevBadge.dataset.tone = item.severity === 'error' ? 'error' : item.severity === 'warn' ? 'warn' : '';
       head.append(make('span', 'qs-item-title', item.title), sevBadge);
-      box.append(head, make('p', 'qs-item-detail', item.detail));
+      const detail = make('p', 'qs-item-detail', item.detail);
+      const cause = data.runtimeContext?.accountHaltReason;
+      if (item.id === 'active_account_halt' && cause) {
+        QuantI18n.bind(detail, t => t('{reason}。请在“账户与风控底线”或运行控制区完成核验并解除熔断后，再调整交易参数。', {
+          reason: (QuantUI.accountHaltLabel(cause, t) || t(cause)).replace(/[。.]$/, ''),
+        }));
+      }
+      box.append(head, detail);
       const actions = make('div', 'qs-item-actions');
       if (item.tab && item.tab !== 'tab-quick-setup') {
         const go = make('button', 'cyber-btn', '定位参数');

@@ -67,15 +67,52 @@ export function hostMetrics(disk: Disk | null, mem: string, vm: string) {
 	};
 }
 
+// /proc/diskstats fields 1, 4, 5 and 8 after major, minor and device.
+// Count whole disks only, never their partitions or overlaid device mappers.
+export function parseDiskStats(text: string) {
+	const disks = new Map<string, { reads: number; readMs: number; writes: number; writeMs: number }>();
+	for (const line of text.split("\n")) {
+		const fields = line.trim().split(/\s+/);
+		if (fields.length < 14 || !/^(?:[hsv]d[a-z]+|xvd[a-z]+|nvme\d+n\d+|mmcblk\d+)$/.test(fields[2])) continue;
+		const values = [3, 6, 7, 10].map(i => Number(fields[i]));
+		if (!values.every(n => Number.isSafeInteger(n) && n >= 0)) continue;
+		const [reads, readMs, writes, writeMs] = values;
+		disks.set(fields.slice(0, 3).join(":"), { reads, readMs, writes, writeMs });
+	}
+	return disks;
+}
+
+type DiskIo = ReturnType<typeof parseDiskStats>;
+function diskInterval(current?: DiskIo, previous?: DiskIo) {
+	const unknown = { diskReads: null, diskWrites: null, diskReadAwaitMs: null, diskWriteAwaitMs: null };
+	if (!current?.size || !previous || current.size !== previous.size) return unknown;
+	let reads = 0, writes = 0, readMs = 0, writeMs = 0;
+	for (const [key, now] of current) {
+		const before = previous.get(key);
+		if (!before || now.reads < before.reads || now.writes < before.writes ||
+			now.readMs < before.readMs || now.writeMs < before.writeMs) return unknown;
+		reads += now.reads - before.reads;
+		writes += now.writes - before.writes;
+		readMs += now.readMs - before.readMs;
+		writeMs += now.writeMs - before.writeMs;
+	}
+	return {
+		diskReads: reads, diskWrites: writes,
+		diskReadAwaitMs: reads ? readMs / reads : null,
+		diskWriteAwaitMs: writes ? writeMs / writes : null,
+	};
+}
+
 async function collect() {
 	const proc = (file: string) => process.platform === "linux" ? readFile(file, "utf8").catch(() => "") : "";
-	const [disk, mem, vm] = await Promise.all([
-		statfs("/").catch(() => null), proc("/proc/meminfo"), proc("/proc/vmstat"),
+	const [disk, mem, vm, io] = await Promise.all([
+		statfs("/").catch(() => null), proc("/proc/meminfo"), proc("/proc/vmstat"), proc("/proc/diskstats"),
 	]);
 	const raw = process.memoryUsage();
 	const { memory, eventLoopDelay } = getProcessHealthSnapshot(raw);
 	return {
 		...hostMetrics(disk, mem, vm),
+		...(io && { diskIo: parseDiskStats(io) }),
 		rssMB: raw.rss / 1e6,
 		heapUsedMiB: memory.heapUsedMb,
 		externalMiB: memory.externalMb,
@@ -116,7 +153,7 @@ function delta(current: number | null, previous?: number | null) {
 	return current != null && previous != null && current >= previous ? current - previous : null;
 }
 
-type Sample = Omit<Reading, "swapIn" | "swapOut"> & ReturnType<typeof cacheSample> & {
+type Sample = Omit<Reading, "swapIn" | "swapOut" | "diskIo"> & ReturnType<typeof diskInterval> & ReturnType<typeof cacheSample> & {
 	at: number;
 	swapInPages: number | null;
 	swapOutPages: number | null;
@@ -217,11 +254,12 @@ export class ResourceMonitor {
 		const last = this.history.at(-1);
 		const continuous = last && at > last.at && at - last.at < 2 * this.config.intervalMs;
 		const previous = continuous ? this.previous : undefined;
-		const { swapIn, swapOut, ...gauges } = reading;
+		const { swapIn, swapOut, diskIo, ...gauges } = reading;
 		const cleanup = this.cleanupSample(at, !!continuous);
 		const sample: Sample = {
 			...gauges, at, ...cleanup,
 			...cacheSample(this.providers),
+			...diskInterval(diskIo, previous?.diskIo),
 			swapInPages: delta(swapIn, previous?.swapIn),
 			swapOutPages: delta(swapOut, previous?.swapOut),
 		};

@@ -13,10 +13,14 @@ export function captureTradeExecutionState() {
 }
 
 /** 快照读取期间执行过交易的币种必须等下一轮，不能用旧快照回写新仓位。 */
-export function tryAcquirePositionReconciliation(symbol: string, snapshot: ReturnType<typeof captureTradeExecutionState>): (() => void) | null {
+export function isPositionSnapshotCurrent(symbol: string, snapshot: ReturnType<typeof captureTradeExecutionState>): boolean {
   const key = normalizeSymbol(symbol);
-  if (snapshot.busySymbols.has(key) || (lastChanged.get(key) || 0) > snapshot.revision) return null;
-  return tryAcquireTradeExecution(key, false);
+  return !snapshot.busySymbols.has(key) && (lastChanged.get(key) || 0) <= snapshot.revision;
+}
+
+export function tryAcquirePositionReconciliation(symbol: string, snapshot: ReturnType<typeof captureTradeExecutionState>): (() => void) | null {
+  if (!isPositionSnapshotCurrent(symbol, snapshot)) return null;
+  return tryAcquireTradeExecution(normalizeSymbol(symbol), false);
 }
 
 export function tryAcquireTradeExecution(symbol: string, increase: boolean): (() => void) | null {

@@ -358,8 +358,9 @@ import {
 } from "../services/backgroundJobRunner";
 import { getSerialTaskSchedulerStats } from "../utils/serialScheduler";
 import { getProcessHealthSnapshot } from "../utils/processHealth";
+import { equityRestingTimings } from "../services/equityRestingTimings";
 import { resourceMonitor } from "../services/resourceMonitor";
-import { createClient } from "../database/runtimeClient";
+import { createClient, getLocalDatabaseTimings } from "../database/runtimeClient";
 import { getQuantShadowStatus } from "../quant/shadowStatus";
 import { initDatabase } from "../database/init";
 import { normalizeCandles } from "../backtesting/backtestDataService";
@@ -1894,6 +1895,8 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				tradingLoop: getTradingLoopRuntimeStatus(),
 				runtimeLoad: {
 					process: getProcessHealthSnapshot(),
+					localDatabase: getLocalDatabaseTimings(),
+					equityResting: equityRestingTimings.snapshot(quantEnvironment().id),
 					backgroundJobs: getBackgroundJobRunnerStats(),
 					schedulers: getSerialTaskSchedulerStats(),
 					riskCoordinator: getRiskCoordinatorRuntimeStatus(),

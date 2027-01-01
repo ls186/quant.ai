@@ -24,6 +24,7 @@ import type { MarketBoardExchange } from "./types";
 
 const BINANCE_PUBLIC_BASE = "https://fapi.binance.com";
 const OI_SAMPLE_TTL_MS = 60_000;
+export const BINANCE_OI_MAX_AGE_MS = OI_SAMPLE_TTL_MS * 3;
 const SENTIMENT_TTL_MS = 60_000;
 const BINANCE_OI_POOL_CAP = 50;
 const BINANCE_OI_MAX_PER_TICK = 5;
@@ -33,6 +34,7 @@ export interface BinanceOiSampleEntry {
 	contract: string;
 	openInterestBase: number;
 	openInterestUsd: number | null;
+	observedAt: number;
 	sampledAt: number;
 }
 
@@ -77,6 +79,7 @@ type PublicFetchFn = (url: string, exchange: MarketBoardExchange, timeoutMs?: nu
 
 let customEnrichmentFetch: PublicFetchFn | null = null;
 const binanceOiSamples = new Map<string, BinanceOiSampleEntry>();
+let lastOiPool: string[] = [];
 let binanceOiCursor = 0;
 let binanceOiRevision = 0;
 let lastOiDegradedReason: string | null = null;
@@ -90,6 +93,7 @@ export function setEnrichmentTestOverride(fn: PublicFetchFn | null): void {
 export function clearEnrichmentCaches(): void {
 	if (binanceOiSamples.size > 0) binanceOiRevision++;
 	binanceOiSamples.clear();
+	lastOiPool = [];
 	binanceOiCursor = 0;
 	lastOiDegradedReason = null;
 	sentimentCache.clear();
@@ -154,10 +158,12 @@ export async function refreshBinanceTopOiSamples(
 ): Promise<BinanceOiCoverageSummary> {
 	const now = opts.now ?? Date.now();
 	const pool = topVolumeContracts.slice(0, BINANCE_OI_POOL_CAP);
+	const poolSymbols = [...new Set(pool.map(item => item.symbol))];
+	lastOiPool = poolSymbols;
 
 	let pruned = false;
 	for (const [k, entry] of binanceOiSamples.entries()) {
-		if (now - entry.sampledAt > OI_SAMPLE_TTL_MS * 3) {
+		if (now - entry.sampledAt > BINANCE_OI_MAX_AGE_MS) {
 			binanceOiSamples.delete(k);
 			pruned = true;
 		}
@@ -179,7 +185,7 @@ export async function refreshBinanceTopOiSamples(
 			: cooling
 				? "rate_limit_cooldown"
 				: "budget_shed";
-		return buildBinanceOiCoverage(pool, now, lastOiDegradedReason);
+		return buildBinanceOiCoverage(poolSymbols, now, lastOiDegradedReason);
 	}
 
 	lastOiDegradedReason = null;
@@ -208,13 +214,23 @@ export async function refreshBinanceTopOiSamples(
 				"openInterest",
 			);
 			const baseQty = finiteNum(raw?.openInterest);
-			if (baseQty !== null && baseQty >= 0) {
+			// Cache expiry uses the OI event clock. Keep local request time
+			// separate so an old observation never increases the polling rate.
+			const receivedAt = opts.now ?? Date.now();
+			const eventAt = raw?.time == null ? receivedAt : finiteNum(raw.time);
+			const observedAt = eventAt && eventAt <= receivedAt + 5_000 ? Math.min(eventAt, receivedAt) : 0;
+			const cached = binanceOiSamples.get(item.symbol);
+			if (cached) cached.sampledAt = Math.max(cached.sampledAt, now);
+			if (baseQty !== null && baseQty >= 0 && observedAt > 0 &&
+				(raw?.symbol == null || raw.symbol === item.contract) &&
+				observedAt > (cached?.observedAt ?? 0)) {
 				const usd = item.refPrice > 0 ? Number((baseQty * item.refPrice).toFixed(2)) : null;
 				binanceOiSamples.set(item.symbol, {
 					symbol: item.symbol,
 					contract: item.contract,
 					openInterestBase: baseQty,
-					openInterestUsd: usd,
+					openInterestUsd: Number.isFinite(usd) ? usd : null,
+					observedAt,
 					sampledAt: now,
 				});
 				binanceOiRevision++;
@@ -226,24 +242,23 @@ export async function refreshBinanceTopOiSamples(
 		}
 	}
 	if (pool.length > 0) binanceOiCursor = (binanceOiCursor + Math.max(1, sampledThisRound)) % pool.length;
-	return buildBinanceOiCoverage(pool, now, lastOiDegradedReason);
+	return buildBinanceOiCoverage(poolSymbols, opts.now ?? Date.now(), lastOiDegradedReason);
 }
 
 function buildBinanceOiCoverage(
-	pool: ReadonlyArray<{ symbol: string }>,
+	pool: readonly string[],
 	now: number,
 	degradedReason: string | null,
 ): BinanceOiCoverageSummary {
-	const poolSet = new Set(pool.map((p) => p.symbol));
 	let sampledCount = 0;
 	let newestTs = 0;
 	let oldestTs = Infinity;
-	for (const sym of poolSet) {
-		const entry = binanceOiSamples.get(sym);
-		if (entry && now - entry.sampledAt <= OI_SAMPLE_TTL_MS * 3) {
+	for (const sym of pool) {
+		const entry = getBinanceOiSample(sym, now);
+		if (entry) {
 			sampledCount++;
-			if (entry.sampledAt > newestTs) newestTs = entry.sampledAt;
-			if (entry.sampledAt < oldestTs) oldestTs = entry.sampledAt;
+			if (entry.observedAt > newestTs) newestTs = entry.observedAt;
+			if (entry.observedAt < oldestTs) oldestTs = entry.observedAt;
 		}
 	}
 	const denominatorCount = pool.length;
@@ -261,28 +276,12 @@ function buildBinanceOiCoverage(
 
 export function getBinanceOiSample(symbol: string, now = Date.now()): BinanceOiSampleEntry | null {
 	const entry = binanceOiSamples.get(String(symbol || "").toUpperCase());
-	if (!entry || now - entry.sampledAt > OI_SAMPLE_TTL_MS * 3) return null;
+	if (!entry || entry.observedAt > now || now - entry.observedAt > BINANCE_OI_MAX_AGE_MS) return null;
 	return entry;
 }
 
 export function getBinanceOiCoverageSnapshot(now = Date.now()): BinanceOiCoverageSummary {
-	const entries = [...binanceOiSamples.values()].filter((e) => now - e.sampledAt <= OI_SAMPLE_TTL_MS * 3);
-	let newest = 0;
-	let oldest = Infinity;
-	for (const e of entries) {
-		if (e.sampledAt > newest) newest = e.sampledAt;
-		if (e.sampledAt < oldest) oldest = e.sampledAt;
-	}
-	return {
-		mode: "top_n_sampled",
-		poolCap: BINANCE_OI_POOL_CAP,
-		denominatorCount: BINANCE_OI_POOL_CAP,
-		sampledCount: entries.length,
-		coveragePct: Number(((entries.length / BINANCE_OI_POOL_CAP) * 100).toFixed(1)),
-		newestAgeMs: entries.length > 0 ? Math.max(0, now - newest) : null,
-		oldestAgeMs: entries.length > 0 && Number.isFinite(oldest) ? Math.max(0, now - oldest) : null,
-		degradedReason: lastOiDegradedReason,
-	};
+	return buildBinanceOiCoverage(lastOiPool, now, lastOiDegradedReason);
 }
 
 /**

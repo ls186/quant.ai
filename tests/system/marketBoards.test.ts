@@ -435,6 +435,29 @@ async function verifyAnalysisGuards(db: ReturnType<typeof createClient>, now: nu
 	const original = globalThis.fetch;
 	let attempts = 0;
 	try {
+		// Use the real SDK with an in-process response, including a truncated
+		// provider completion. Neither the return nor the saved report may leak it.
+		let completions = 0;
+		for (const finish of ["length", "stop"]) {
+			globalThis.fetch = async () => {
+				completions++;
+				return Response.json({
+					id: "offline", object: "chat.completion", model: "offline-model", created: 1,
+					choices: [{ index: 0, finish_reason: finish, message: { role: "assistant",
+						content: finish === "stop" ? JSON.stringify(answer) : '{"headline":"PRIVATE_FRAGMENT' } }],
+					usage: { prompt_tokens: 100, completion_tokens: 150, total_tokens: 250 },
+				});
+			};
+			const result = await analyzeBoardPortfolio(base, { ...readers, boardDb: db });
+			assert.equal(result.llmFinishReason, finish);
+			assert.equal(result.llmStatus, finish === "stop" ? "ok" : "fallback_quant_only");
+			assert.equal(result.llmFallbackCode, finish === "stop" ? undefined : "json_parse_error");
+			assert.deepEqual(result.usage, { inputTokens: 100, outputTokens: 150 });
+			const saved = await getSavedPortfolioReport(db, result.id);
+			assert.equal(saved?.llmFinishReason, finish);
+			assert(!JSON.stringify([saved, result]).includes("PRIVATE_FRAGMENT"));
+		}
+		assert.equal(completions, 2);
 		globalThis.fetch = async () => {
 			attempts++;
 			return new Response(JSON.stringify({ error: { message: "rate limit", type: "limited" } }), {
@@ -445,7 +468,9 @@ async function verifyAnalysisGuards(db: ReturnType<typeof createClient>, now: nu
 		assert.equal(await providerRetryAt(config), 0);
 		const limited = await analyzeBoardPortfolio(base, readers);
 		assert.equal(limited.llmStatus, "fallback_quant_only");
+		assert.equal(limited.llmAttempted, true);
 		const cooling = await analyzeBoardPortfolio(base, readers);
+		assert.equal(cooling.llmAttempted, false);
 		assert.match(cooling.llmFallbackReason ?? "", /冷却/);
 		assert.equal(attempts, 1);
 		assert.equal(await providerRetryAt(config), 0);
@@ -679,6 +704,7 @@ async function run() {
 	assert.equal(crossRows[0].longExchange, "okx");
 	assert.equal(crossRows[0].shortExchange, "binance");
 	assert.equal(crossRows[0].settlementMismatch, true);
+	assert.ok(crossRows[0].dailyFundingSpreadPct !== null);
 	assert.ok(Math.abs(crossRows[0].dailyFundingSpreadPct - 0.54) < 0.001, `expected 0.54%/day, got ${crossRows[0].dailyFundingSpreadPct}`);
 	assert.ok(crossRows[0].breakEvenDays !== null && crossRows[0].breakEvenDays < 1, "fast break-even expected");
 
@@ -688,6 +714,7 @@ async function run() {
 	assert.equal(solArb.shortExchange, "okx");
 	assert.equal(solArb.settlementMismatch, false);
 	assert.equal(solArb.liquidityGrade, "A");
+	assert.ok(solArb.dailyFundingSpreadPct !== null);
 	assert.ok(Math.abs(solArb.dailyFundingSpreadPct - 0.15) < 0.001);
 
 	// 4. Snapshot capability degradation (us_equity on OKX must degrade cleanly)
@@ -756,6 +783,7 @@ async function run() {
 			onStage: (evt) => stagesSeen.push(evt.stage),
 			llmTransport: async () => ({
 				model: "mock-deepseek-flash",
+				finishReason: "stop",
 				inputTokens: 600,
 				outputTokens: 320,
 				text: JSON.stringify({
@@ -817,12 +845,18 @@ async function run() {
 	assert.equal(history.length, 1);
 	const loadedReport = await getSavedPortfolioReport(db, report.id);
 	assert.equal(loadedReport?.id, report.id);
+	assert.equal(loadedReport?.llmSchemaVersion, 1);
+	assert.equal(loadedReport?.llmFinishReason, "stop");
+	assert.equal(loadedReport?.llmAttempted, true);
+	assert.deepEqual(loadedReport?.usage, { inputTokens: 600, outputTokens: 320 });
 
 	const cachedHit = await analyzeBoardPortfolio(
 		{ symbols: ["SOL", "HYPER"], scope: "cross", mode: "cross_arb", includeHoldings: true, includeMacro: false },
 		{ db, activeExchange: "binance", now: () => now + 5_000 },
 	);
 	assert.equal(cachedHit.cached, true, "identical ordered basket within 60s must hit cache");
+	assert.equal(cachedHit.llmAttempted, false);
+	assert.equal(report.llmAttempted, true, "cache hits must not mutate the saved report");
 
 	// Reordered basket or different principal must NOT falsely hit another cache entry.
 	const reorderedMiss = await analyzeBoardPortfolio(
@@ -1279,8 +1313,12 @@ async function verifyUsabilityM20Batch02(
 					symbol: "NOCANDLE", exchange: "binance", price: 5, bid: 4.99, ask: 5.01, spreadBps: 40,
 					quoteVolume24h: 40_000_000, fundingRate: 0.0002, amplitude24hPct: 28.4, listedDays: 12, observedAt: liveNow,
 				}),
+				makeRow({
+					symbol: "BTC", exchange: "binance", price: 50000, bid: 49999, ask: 50001, spreadBps: 0.4,
+					quoteVolume24h: 1_000_000_000, fundingRate: 0.0001, amplitude24hPct: 4, listedDays: 900, observedAt: liveNow,
+				}),
 			],
-			health: { exchange: "binance", ok: true, stale: false, coolingDown: false, symbolCount: 2, fetchedAt: liveNow, fundingFetchedAt: liveNow, oiFetchedAt: null, error: null },
+			health: { exchange: "binance", ok: true, stale: false, coolingDown: false, symbolCount: 3, fetchedAt: liveNow, fundingFetchedAt: liveNow, oiFetchedAt: null, error: null },
 		},
 		okx: {
 			exchange: "okx",
@@ -1361,6 +1399,90 @@ async function verifyUsabilityM20Batch02(
 	assert.equal(singlePrevJson.quant.features[0].candleSourceScope, "exact_single");
 	assert.equal(singlePrevJson.quant.features[0].candleSourceVenue, "binance");
 
+	// Optional venue annotations are often null in otherwise valid JSON. A transport
+	// may not synthesize missing legs, extend the evidence set or retry a paid request.
+	const validAllocation = { symbol: "SOL", role: "core_long", suggestedWeightPct: 40, executionStyle: "gtx",
+		rationale: "观察流动性", keyLevelNote: "观察支撑", venueHint: null };
+	const validAnswer = { stance: "neutral", headline: "观察", summary: "仅用于研究", riskAlerts: [],
+		allocations: [validAllocation], pairIdeas: null, evidenceIds: ["sym-SOL"] };
+	let validationCalls = 0;
+	let format = "";
+	// Provide a complete history for the rank examples, including the symbol
+	// whose missing data blocked model use in the earlier preview.
+	const rankHistory: typeof candlesMap = { ...candlesMap, NOCANDLE: makeHourlyCandles(now, 160, 5, 0.0003, 0.012, 0.1) };
+	const analyzeFixture = (value: unknown, symbols = ["SOL"]) => analyzeBoardPortfolio(
+		{ symbols, scope: "binance", mode: "rank", includeHoldings: false, includeMacro: false, forceRefresh: true },
+		{
+			now: () => now, activeExchange: "binance",
+			candlesReader: async (_, symbol) => rankHistory[symbol] ?? [], fundingHistoryReader: async () => fundingHist,
+			llmTransport: async ({ system, prompt }) => {
+				assert(prompt.includes(`allocations 必须恰好 ${symbols.length} 项`));
+				validationCalls++;
+				format = system;
+				return { text: JSON.stringify(value), model: "mock", inputTokens: 120, outputTokens: 45, finishReason: "PRIVATE_PROVIDER_TEXT" };
+			},
+		},
+	);
+	const optionalFields = await analyzeFixture(validAnswer);
+	assert.equal(optionalFields.llmStatus, "ok", "optional null annotations must not discard a valid report");
+	assert.equal(optionalFields.llmFinishReason, "unknown");
+	assert(!JSON.stringify(optionalFields).includes("PRIVATE_PROVIDER_TEXT"));
+	assert.equal(optionalFields.ai?.allocations[0].venueHint, undefined);
+	assert.deepEqual(optionalFields.ai?.pairIdeas, []);
+	assert.equal(optionalFields.ai?.allocations[0].suggestedWeightPct, 40);
+	assert.match(format, /"suggestedWeightPct":\s*\d/);
+	assert.equal(validationCalls, 1);
+	const invalidItem = async (item: Record<string, unknown>) =>
+		analyzeFixture({ ...validAnswer, allocations: [{ ...validAllocation, ...item }] });
+	for (const [patch, path] of [
+		[{ suggestedWeightPct: "40%" }, "allocations.0.suggestedWeightPct"],
+		[{ suggestedWeightPct: null }, "allocations.0.suggestedWeightPct"],
+		[{ role: "PRIVATE_EXAMPLE" }, "allocations.0.role"],
+		[{ keyLevelNote: " " }, "allocations.0.keyLevelNote"],
+		[{ rationale: "x".repeat(241) }, "allocations.0.rationale"],
+	] as const) {
+		const failure = await invalidItem(patch);
+		assert.equal(failure.llmFallbackCode, "schema_mismatch");
+		assert.equal(failure.llmBilledInvalid, true);
+		assert.equal(failure.llmValidationIssue?.path, path);
+		assert.ok(failure.llmValidationIssue?.code);
+		assert(!JSON.stringify(failure).includes("PRIVATE_EXAMPLE"));
+		assert.equal(failure.ai, null);
+	}
+	const invalidSymbol = await invalidItem({ symbol: "OTHER" });
+	assert.deepEqual(invalidSymbol.llmValidationIssue, { path: "allocations", code: "allocation_symbol" });
+	assert.equal((await invalidItem({ role: "watch" })).llmValidationIssue?.code, "inactive_weight");
+	assert.equal(validationCalls, 8);
+
+	const basket = ["SOL", "BTC", "NOCANDLE"];
+	const allocations = [
+		validAllocation, { ...validAllocation, symbol: "BTC", suggestedWeightPct: 60 },
+		{ ...validAllocation, symbol: "NOCANDLE", role: "watch", executionStyle: "wait", suggestedWeightPct: 0 },
+	];
+	const ranked = await analyzeFixture({ ...validAnswer, allocations }, basket);
+	assert.equal(ranked.llmStatus, "ok", JSON.stringify([ranked.quant.symbols, ranked.llmFallbackCode, ranked.llmValidationIssue]));
+	assert.deepEqual(ranked.ai?.allocations.map(a => a.suggestedWeightPct), [40, 60, 0]);
+	assert.equal(ranked.llmWeightedSymbolCount, 2);
+	const missing = await analyzeFixture({ ...validAnswer, allocations: allocations.slice(0, 2) }, basket);
+	assert.deepEqual(missing.llmValidationIssue, { path: "allocations", code: "allocation_coverage" });
+	const excess = await analyzeFixture({ ...validAnswer,
+		allocations: [{ ...validAllocation, suggestedWeightPct: 41 }, ...allocations.slice(1)] }, basket);
+	assert.deepEqual(excess.llmValidationIssue, { path: "allocations", code: "allocation_total" });
+	assert.equal(validationCalls, 11, "no paid retries on invalid output");
+	const allWatch = await invalidItem({ role: "watch", executionStyle: "wait", suggestedWeightPct: 0 });
+	assert.equal(allWatch.llmStatus, "ok");
+	assert.equal(allWatch.llmWeightedSymbolCount, 0);
+	assert.equal(excess.llmWeightedSymbolCount, undefined);
+	const skipped = await analyzeBoardPortfolio(
+		{ symbols: ["NOCANDLE"], scope: "binance", mode: "rank", includeHoldings: false, includeMacro: false, forceRefresh: true },
+		{ now: () => now, activeExchange: "binance", candlesReader: async () => [], fundingHistoryReader: async () => [],
+			llmTransport: async () => { validationCalls++; throw Error("unexpected model call"); } },
+	);
+	assert.equal(skipped.llmAttempted, false);
+	assert.equal(skipped.llmFallbackStage, "precheck");
+	assert.equal(skipped.llmFinishReason, undefined);
+	assert.equal(validationCalls, 12);
+
 	// 2. Granular fallback codes + llmBilledInvalid
 	const parseFail = await analyzeBoardPortfolio(
 		{ symbols: ["SOL"], scope: "binance", mode: "rank", includeHoldings: false, includeMacro: false, forceRefresh: true },
@@ -1369,13 +1491,16 @@ async function verifyUsabilityM20Batch02(
 			activeExchange: "binance",
 			candlesReader: async () => candlesMap.SOL,
 			fundingHistoryReader: async () => fundingHist,
-			llmTransport: async () => ({ text: "not json at all", model: "mock", inputTokens: 120, outputTokens: 45 }),
+			llmTransport: async () => ({ text: "not json at all", model: "mock", inputTokens: 120, outputTokens: 45, finishReason: "length" }),
 		},
 	);
 	assert.equal(parseFail.llmStatus, "fallback_quant_only");
 	assert.equal(parseFail.llmFallbackCode, "json_parse_error");
 	assert.equal(parseFail.llmFallbackStage, "parse");
 	assert.equal(parseFail.llmBilledInvalid, true);
+	assert.equal(parseFail.llmFinishReason, "length");
+	assert.equal(parseFail.llmAttempted, true);
+	assert.deepEqual(parseFail.usage, { inputTokens: 120, outputTokens: 45 });
 
 	const schemaFail = await analyzeBoardPortfolio(
 		{ symbols: ["SOL"], scope: "binance", mode: "rank", includeHoldings: false, includeMacro: false, forceRefresh: true },
@@ -1522,6 +1647,8 @@ async function verifyUsabilityM20Batch02(
 	);
 	assert.equal(providerHtmlFail.llmFallbackCode, "llm_unavailable");
 	assert.equal(providerHtmlFail.llmFallbackStage, "provider");
+	assert.equal(providerHtmlFail.llmAttempted, true);
+	assert.equal(providerHtmlFail.llmFinishReason, undefined);
 	assert.equal(providerHtmlFail.llmBilledInvalid, undefined);
 
 	// 6. Client abort during loadSeries MUST NOT emit unhandledRejection

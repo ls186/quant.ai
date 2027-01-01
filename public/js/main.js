@@ -3101,8 +3101,12 @@ class TradingMonitor {
             this.setOpsText('ops-api-key-status', `${okCount}/4 已配置`, keyTone);
             const accountRisk = data.accountRisk || {};
 			const maxLossEnabled = Number(accountRisk.maxLossUsdt || 0) > 0;
-			const lockText = data.accountHalt
-                ? `账户已熔断：${data.accountHalt.reason}（${data.accountHalt.triggeredAt || '时间未知'}）`
+            const halt = data.accountHalt;
+            const lockText = halt
+                ? t => t('账户已熔断 · {reason}（{time}）', {
+                    reason: QuantUI.accountHaltLabel(halt.reason, t) || t(halt.reason || '请核对恢复条件'),
+                    time: halt.triggeredAt || t('时间未知'),
+                })
                 : accountRisk.riskBasisUnavailable ? 'USDT 风控数据待核验，暂停开新仓'
                 : accountRisk.blockNewByDrawdown ? `账户回撤 ${Number(accountRisk.drawdownPercent).toFixed(2)}%，暂停开新仓`
                 : accountRisk.lossLocked
@@ -3112,7 +3116,11 @@ class TradingMonitor {
 				: maxLossEnabled
 					? `累计亏损余量 ${Number(accountRisk.remainingLossCapacity || 0).toFixed(2)} USDT`
 					: `距最低权益 ${Number(accountRisk.distanceToStopLoss || 0).toFixed(2)} USDT`;
-            this.setOpsText('ops-loss-lock-status', lockText, accountRisk.lossLocked ? 'danger' : 'ok');
+            const lockTone = halt || accountRisk.lossLocked || accountRisk.blockNewByDrawdown || accountRisk.riskBasisUnavailable
+                ? 'danger' : 'ok';
+            const formatLock = typeof lockText === 'function' ? lockText : t => t(lockText);
+            this.setOpsText('ops-loss-lock-status', formatLock(QuantI18n.t), lockTone);
+            QuantI18n.bind(document.getElementById('ops-loss-lock-status'), formatLock);
             const dq = data.dataQuality || {};
             const ageText = dq.lastProcessAgeMs === null || dq.lastProcessAgeMs === undefined ? '--' : `${Math.round(Number(dq.lastProcessAgeMs) / 1000)}s`;
             this.setOpsText('ops-data-quality', dq.ok ? `正常 · ${ageText}` : `异常 · ${ageText}`, dq.ok ? 'ok' : 'danger');
@@ -3183,7 +3191,7 @@ class TradingMonitor {
             tone = 'danger';
             const restriction = mode === 'close_only' ? '只允许平仓' : '暂停开新仓';
             const cause = safety.accountHalt.reason || '请核对恢复条件';
-            reason = t => [t(restriction), t(cause)].join(' · ');
+            reason = t => [t(restriction), QuantUI.accountHaltLabel(cause, t) || t(cause)].join(' · ');
         } else if (accountRisk?.riskBasisUnavailable || accountRisk?.blockNewByDrawdown) {
             label = '暂停开新仓';
             tone = 'danger';
