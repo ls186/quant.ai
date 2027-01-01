@@ -3,7 +3,7 @@ import { retryInvalidatedPositionRead } from "../services/exchangeReadFailure";
 import { quantScans } from "./quantScanCoordinator";
 import { sharedDiscovery } from "../marketDiscovery/compatibility";
 import { beginDiscovery } from "../marketDiscovery/metrics";
-import { observedFundingRate } from "../services/fundingRateHistory";
+import { RiskFundingPrefetch } from "./riskFundingPrefetch";
 import { registerAdvancedReload } from "../utils/advancedSettingsRuntime";
 import { PROTECTION_CHECK_INTERVAL_MS } from "../quant/protectionEvidence";
 import { runStructureExitObservations } from "../services/structureExitObserver";
@@ -17,7 +17,6 @@ import { runNativeProtectionCheck } from "../services/nativeProtection";
 import { startExchangeUserDataStream, stopExchangeUserDataStream, getExchangeUserDataStreamStatus as getUnifiedExchangeUserDataStreamStatus } from "../services/exchangeUserDataStream";
 import { readAccountHistoryStats } from "../database/accountHistorySeed";
 import {checkExecutionOwner, quantEnvironment} from "../quant/environment";
-import {markUnavailable,temporaryRestrictions} from "../system/instrumentAvailability";
 import { syncLlmRestingOrders } from "../services/restingLimitOrderService";
 import { MIDTERM_4H_SCHEDULE, runMidTerm4hTrendScan } from "../services/midTermTrendEngine";
 import { runMultiQuant } from "../quant/runtime";
@@ -36,18 +35,19 @@ import { runPositionAdjustCheck, startPositionAdjustMonitor, stopPositionAdjustM
 import { runFundingRateCheck, getFundingMonitorSummary } from "./fundingRateMonitor";
 import { recordAccountAssets } from "./accountRecorder";
 import { getTradingStrategy, getStrategyParams } from "../agents/tradingAgent";
-import { RISK_PARAMS } from "../config/riskParams";
-import { getFundingRateFromCache, setFundingRateCache, CACHE_TTLS } from "../services/cacheTools";
+import { getFundingRateFromCache } from "../services/cacheTools";
 import { createClient } from "../database/runtimeClient";
 import { deferTradeReconciliationRepair, getInconsistentTradeReconciliations, reconcileLocalPositionsWithExchange, repairTradeReconciliationMismatch } from "../utils/tradeReconciliation";
-import { discoveryReader } from "../marketDiscovery/compatibility";
 import { createSerialTaskScheduler, type SerialTaskScheduler } from "../utils/serialScheduler";
 import { recordTradeActionArbitrationCycle, type TradeActionIntent } from "../utils/tradeActionArbiter";
 import { evaluateAccountLossGuard, type AccountLossGuardResult } from "./accountLossGuard";
 
+export { buildFundingPrefetchSymbols } from "./riskFundingPrefetch";
+
 const logger = createLogger({ name: "risk-coordinator", level: "info" });
 
 let scheduler: SerialTaskScheduler | null = null;
+let fundingPrefetch: RiskFundingPrefetch | null = null;
 let accountSafetyScheduler: SerialTaskScheduler | null = null;
 let nativeProtectionScheduler: SerialTaskScheduler | null = null;
 let positionExitScheduler: SerialTaskScheduler | null = null;
@@ -72,42 +72,6 @@ let lastReconciliationCheckAt: number = 0;
 let lastAlertedReconciliationId: number = 0;
 const recordIntervalMs = () => Math.max(1, Number.parseInt(process.env.ACCOUNT_RECORD_INTERVAL_MINUTES || "10")) * 60 * 1000;
 const reconciliationCheckIntervalMs = () => Math.max(30, Number.parseInt(process.env.TRADE_RECONCILIATION_CHECK_SECONDS || "60")) * 1000;
-// 资金费率缓存统一由 cacheTools 维护（TTL见 CACHE_TTLS）
-
-function normalizeBaseSymbol(input: unknown): string {
-  return String(input || "").toUpperCase().replace(/[-_]?USDT$/i, "").trim();
-}
-
-function extractPositionSymbol(position: unknown): string {
-  const rawPosition = position as { contract?: unknown; symbol?: unknown };
-  return normalizeBaseSymbol(rawPosition.contract || rawPosition.symbol || "");
-}
-
-async function runWithConcurrency<T>(items: T[], concurrency: number, worker: (item: T) => Promise<void>): Promise<void> {
-  const limit = Math.max(1, concurrency);
-  let index = 0;
-  const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
-    while (index < items.length) {
-      const current = items[index++];
-      await worker(current);
-    }
-  });
-  await Promise.all(runners);
-}
-
-export async function buildFundingPrefetchSymbols(positions: unknown[]): Promise<string[]> {
-  const { getCoreSymbols } = await import("../system/symbolRegistry");
-  const active = positions.map(extractPositionSymbol).filter(Boolean);
-  const whitelist = await getCoreSymbols().catch(() => RISK_PARAMS.TRADING_SYMBOLS);
-  const candidateSymbols = (discoveryReader.read("funding")?.symbols || [])
-    .map((symbol) => normalizeBaseSymbol(symbol))
-    .filter(Boolean);
-  const limit = Math.max(1, Number.parseInt(process.env.RISK_FUNDING_SYMBOL_LIMIT || "40") || 40);
-  // Always retain the funding check for positions already held.
-  const unavailable = new Set(temporaryRestrictions().map(row => row.symbol));
-  const additional = [...candidateSymbols, ...whitelist].filter(s => !unavailable.has(s));
-  return Array.from(new Set([...active, ...additional])).slice(0, limit);
-}
 
 const POSITION_MUTATING_ACTION_KINDS = new Set<TradeActionIntent["actionKind"]>([
   "force_close",
@@ -447,10 +411,14 @@ function initializeRiskCoordinator(manual = false) {
   multiQuantStandaloneScheduler.start({ runImmediately: false });
 
 
+  const funding = new RiskFundingPrefetch();
+  fundingPrefetch = funding;
   // 统一调度：每10秒采集一次持仓快照并分发
   const exec = async () => {
     try {
-      const fundingScope=quantEnvironment().id;
+      const timing = scheduler;
+      timing?.markPhase("riskChecks");
+      const fundingScope = quantEnvironment().id;
       const exchangeClient = createExchangeClient();
       // 账户净值峰值监控（统一）
       try {
@@ -640,27 +608,11 @@ function initializeRiskCoordinator(manual = false) {
           logger.warn({ error: auditError, cycleId, dispatchStage }, "中断风控周期的动作审计写入失败，保留原始调度错误");
         }
       }
-      try {
-        // 中文注释：运行时动态获取允许的符号列表（支持黑白名单模式）
-        const symbols: string[] = await buildFundingPrefetchSymbols(positions);
-        const concurrency = Math.max(1, Number.parseInt(process.env.RISK_FUNDING_FETCH_CONCURRENCY || "3") || 3);
-        await runWithConcurrency(symbols, concurrency, async (sym) => {
-          const cached = getFundingRateFromCache(sym);
-          if (cached === null) {
-            try {
-              // 统一通过交易所客户端并走限流器获取资金费率，避免大币池并发打满接口。
-              const fundingRate: any = await exchangeClient.getFundingRate(`${sym}_USDT`);
-              const r = observedFundingRate(fundingRate?.r ?? fundingRate?.funding_rate ?? fundingRate?.rate);
-              if (Number.isFinite(r)) setFundingRateCache(sym, r);
-            } catch (e: any) {
-              markUnavailable(fundingScope,sym,"funding",e);
-              // 其他资金费率错误静默处理，避免风控循环日志过载。
-            }
-          }
-        });
-      } catch {}
-      // 资金费率累计监控（在更新资金费率缓存后执行）
-      await runFundingRateCheck(positions);
+      timing?.markPhase("heldFunding");
+      await funding.run(exchangeClient, fundingScope, positions, () => {
+        timing?.markPhase("fundingMonitor");
+        return runFundingRateCheck(positions);
+      });
     } catch (err: any) {
       logger.warn(`风控协调器执行失败: ${err.message || err}`);
       if (manualScheduling) throw err;
@@ -687,6 +639,8 @@ function initializeRiskCoordinator(manual = false) {
 export function stopRiskCoordinator() {
   if (!running) return;
   running = false;
+  fundingPrefetch?.stop();
+  fundingPrefetch = null;
   if(sharedDiscovery() && quantScans.status().owner==="standalone") quantScans.invalidate();
   manualTasks.clear();
   manualScheduling = false;

@@ -35,6 +35,7 @@ export const safetySuites = {
     'discoveryReplay.test.ts',
     'quantScanOwnership.test.ts',
     'discoveryLifecycle.test.ts',
+    'riskFundingPrefetch.test.ts',
     'tradableUniverseIsolation.test.ts',
     'dashboardReadSecurity.test.ts',
     'frontendAccountDisplay.test.ts',

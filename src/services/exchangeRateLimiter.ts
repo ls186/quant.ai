@@ -131,16 +131,21 @@ export class WeightWindow {
 	private waitingWeight = 0;
 	private waitingUntil = 0;
 	constructor(private readonly max = 1200) {}
-	/** Refuse background work without registering a waiting high-weight request. */
-	tryReserveSpare(now: number, weight: number): boolean {
-		if (now < this.waitingUntil || !Number.isSafeInteger(weight) || weight <= 0) return false;
+	/** A read-only estimate. A waiting foreground request takes priority. */
+	spareWeight(now: number): number {
+		if (now < this.waitingUntil) return 0;
 		let live = this.spent;
 		for (const entry of this.ledger) {
 			if (entry.at > now - 60_000) break;
 			live -= entry.weight;
 		}
 		// Leave the last quarter of the shared window to normal callers.
-		return live + weight <= this.max * 0.75 && this.reserve(now, weight) === 0;
+		return Math.max(0, Math.floor(this.max * 0.75 - live));
+	}
+
+	tryReserveSpare(now: number, weight: number): boolean {
+		return Number.isSafeInteger(weight) && weight > 0 &&
+			weight <= this.spareWeight(now) && this.reserve(now, weight) === 0;
 	}
 
 	reserve(now: number, weight: number) {
@@ -223,18 +228,34 @@ export class ExchangeRateLimiter {
 		return loaded.length;
 	}
 
+	private publicHeadroom(exchange: ExchangeName, group: ExchangeEndpointGroup) {
+		if (!market(group) || this.queueTail.has(this.key(exchange, group)) || this.isCoolingDown(exchange, group)) return;
+		const now = Date.now();
+		const cfg = this.getConfig(exchange, group);
+		const state = this.getState(exchange, group, now);
+		const tokens = Math.min(cfg.capacity, state.tokens + (now - state.updatedAt) * cfg.refillPerSecond / 1000);
+		const available = Math.floor(tokens) - Math.ceil(cfg.capacity / 4);
+		if (available > 0) return { state, tokens, available, now };
+	}
+
+	/** Each single-contract funding read costs one unit. The adapter still acquires it exactly once. */
+	fundingPrefetchCapacity(exchange: ExchangeName): number {
+		const room = this.publicHeadroom(exchange, "funding");
+		if (!room) return 0;
+		return getExchangeCapabilities(exchange).usesPublicWeightBudget
+			? Math.min(room.available, this.budget.spareWeight(room.now))
+			: room.available;
+	}
+
 	/** Non-queuing public reads only. Never change the normal acquire/schedule path. */
 	tryAcquireSparePublic(
 		exchange: ExchangeName,
 		group: "ticker" | "exchangeInfo" | "funding" | "openInterest" | "candles",
 		weight: number,
 	): boolean {
-		if (!market(group) || this.queueTail.has(this.key(exchange, group)) || this.isCoolingDown(exchange, group)) return false;
-		const now = Date.now();
-		const cfg = this.getConfig(exchange, group);
-		const state = this.getState(exchange, group, now);
-		const tokens = Math.min(cfg.capacity, state.tokens + (now - state.updatedAt) * cfg.refillPerSecond / 1000);
-		if (tokens < 1 + Math.ceil(cfg.capacity / 4)) return false;
+		const room = this.publicHeadroom(exchange, group);
+		if (!room) return false;
+		const { state, tokens, now } = room;
 		if (getExchangeCapabilities(exchange).usesPublicWeightBudget && !this.budget.tryReserveSpare(now, weight)) return false;
 		state.tokens = tokens - 1;
 		state.updatedAt = now;
