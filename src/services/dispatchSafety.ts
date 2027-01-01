@@ -26,13 +26,15 @@ export type FinalAuthorization = (claim?: (check: LocalCheck) => Promise<void>) 
 // Never hold the writer across exchange, catalog or scheduler calls. Pin the
 // latest committed state while checking local authority and all stop evidence.
 export function finalAuthorization(db: Client, environment: string, symbol: string,
-  batch: TerminalBatch | undefined, admission?: Admission, options?: { stockMode?: string; feature?: string }): FinalAuthorization {
+  batch: TerminalBatch | undefined, admission?: Admission,
+  options?: { stockMode?: string; stockCapacity?: LocalCheck; feature?: string }): FinalAuthorization {
   const check: LocalCheck = async reader => {
     if (await dispatchExecutionGuard(reader)) throw new OrderNotSubmittedError("decision_changed");
     const feature = options?.feature;
     if (feature && (await getRuntimeStringUncached(feature, process.env[feature] || "false", reader)).trim().toLowerCase() !== "true")
       throw new OrderNotSubmittedError("resting_authorization_changed");
     await assertLocalEntryPolicy(reader, symbol, options?.stockMode);
+    if (options?.stockCapacity) await options.stockCapacity(reader);
     await batch?.read(reader);
     await assertDispatchOpen(reader, environment, admission);
   };

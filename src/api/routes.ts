@@ -34,7 +34,7 @@ import { nativeTakeProfitPrefix } from "../services/nativeTakeProfit";
 import { streamSSE } from "hono/streaming";
 import { exchangeSyncBus } from "../services/binanceUserDataStream";
 import { getExchangeUserDataStreamStatus } from "../services/exchangeUserDataStream";
-import { isExternalObserveOnlyPosition, isUsEquityExchangeSymbol } from "../services/externalPositionPolicy";
+import { isExternalObserveOnlyPosition, externalEquityEntries } from "../services/externalPositionPolicy";
 import { buildIdentity, processStartedAt } from "../utils/buildIdentity";
 import { positionExitProgress, pendingExitProgress, parseClosePercentage, closeResponse } from "./positionCloseStatus";
 import { normalizeExchangeOpenOrders, type NormalizedOpenOrder, type OpenOrderIntentMeta } from "../utils/openOrdersFormat";
@@ -117,6 +117,7 @@ import {
 	getTokenizedStockContractSettings,
 	isTokenizedStockLiveExecutionAllowed,
 	normalizeTokenizedStockContract,
+	occupiedEquityContracts,
 	normalizeTokenizedStockContractConfigPayload,
 	settingsToTokenizedStockContractConfigPayload,
 } from "../services/tokenizedStockContractConfig";
@@ -2078,50 +2079,24 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 				logger.warn(`美股代币合约上下文状态读取失败，返回其余可用状态: ${contextResult.error}`);
 			}
 			// 合并交易所侧外部手动挂出的普通美股限价挂单（排除保护单与已登记的本地 restingOrders）
-			let mergedRestingOrders = [...restingOrders];
+			const mergedRestingOrders = [...restingOrders];
 			if (settings.executionMode !== "dry_run") {
 				try {
 					const exClient = createExchangeClient();
 					if (typeof exClient.getOpenOrders === "function") {
 						const rawExOrders = await exClient.getOpenOrders().catch(() => []);
-						const knownIds = new Set(
-							restingOrders
-								.flatMap((r: any) => [r.id, r.exchangeOrderId, r.clientOrderId])
-								.filter(Boolean)
-								.map((v: any) => String(v)),
-						);
-						for (const o of Array.isArray(rawExOrders) ? rawExOrders : []) {
-							const typ = String((o as any).type || (o as any).orderType || "").toUpperCase();
-							if ((o as any).closePosition || typ.includes("STOP") || typ.includes("TAKE_PROFIT")) continue;
-							const symRaw = String((o as any).symbol || (o as any).contract || "").toUpperCase();
-							if (!symRaw || !(await isUsEquityExchangeSymbol(symRaw))) continue;
-							const exId = String((o as any).orderId || (o as any).id || "");
-							const cid = String((o as any).clientOrderId || "");
-							if ((exId && knownIds.has(exId)) || (cid && knownIds.has(cid))) continue;
-							const px = Number((o as any).price || 0);
-							const qty = Math.abs(Number((o as any).origQty ?? (o as any).quantity ?? (o as any).size ?? 0));
-							if (!(px > 0) || !(qty > 0)) continue;
-							const orderSide = String((o as any).side || "").toLowerCase();
-							const posSide = String((o as any).positionSide || "").toLowerCase();
-							const side = posSide === "short" || (posSide !== "long" && orderSide === "sell") ? "short" : "long";
-							const cleanSym = symRaw.replace(/_USDT$/i, "USDT");
+						const normalized = normalizeExchangeOpenOrders(rawExOrders.filter(o =>
+							o && o.closePosition !== true && o.closePosition !== "true"));
+						for (const order of await externalEquityEntries(normalized, restingOrders)) {
+							const { symbol, contract } = normalizeTokenizedStockContract(order.contract);
+							const leverage = Math.max(1, settings.maxLeverage);
 							mergedRestingOrders.push({
-								id: exId || `ext-eq-${cleanSym}-${px}`,
-								exchangeOrderId: exId || undefined,
-								symbol: cleanSym,
-								contract: `${cleanSym.replace(/USDT$/i, "")}_USDT`,
-								side,
-								status: "open",
-								limitPrice: px,
-								quantity: qty,
-								marginUsdt: (px * qty) / Math.max(1, settings.maxLeverage || 2),
-								leverage: Math.max(1, settings.maxLeverage || 2),
-								executionMode: settings.executionMode,
-								source: "exchange_external_order",
-								reduceOnly: Boolean((o as any).reduceOnly),
+								id: order.id, exchangeOrderId: order.id, symbol, contract, side: order.side,
+								status: "open", limitPrice: order.price, quantity: order.remainingQuantity,
+								marginUsdt: order.price * order.remainingQuantity / leverage, leverage,
+								executionMode: settings.executionMode, source: "exchange_external_order", reduceOnly: false,
 								expiresAt: new Date(Date.now() + 24 * 3600_000).toISOString(),
-								createdAt: (o as any).time ? new Date(Number((o as any).time)).toISOString() : new Date().toISOString(),
-								updatedAt: (o as any).updateTime ? new Date(Number((o as any).updateTime)).toISOString() : new Date().toISOString(),
+								createdAt: order.createdAt, updatedAt: order.createdAt,
 							} as any);
 						}
 					}
@@ -2170,7 +2145,10 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 					remainingMarginUsdt: Number(Math.max(0, maxTotalMarginUsdt - usedMarginUsdt).toFixed(4)),
 					maxTotalMarginUsdt: Number(maxTotalMarginUsdt.toFixed(4)),
 					openPositions: state.positions.length,
+					heldContracts: occupiedEquityContracts(state.positions).size,
+					occupiedContracts: occupiedEquityContracts(state.positions, mergedRestingOrders).size,
 					activeRestingOrders: mergedRestingOrders.length,
+					restingMaxConcurrent: settings.restingMaxConcurrent,
 					maxConcurrentPositions: settings.maxConcurrentPositions,
 					totalRiskUsd: Number(totalRiskUsd.toFixed(4)),
 				},
@@ -5956,14 +5934,15 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 						"读取当前挂单",
 					);
 					const intents: OpenOrderIntentMeta[] = [];
+					const environment = quantEnvironment().id;
 					try {
-						const intentRows = await dbClient.execute(`
-							SELECT client_order_id, order_id, request_json, context_json
+						const intentRows = await dbClient.execute({ sql: `
+							SELECT symbol AS contract, client_order_id, order_id, request_json, context_json
 							FROM quant_order_intents
-							WHERE status IN ('prepared', 'submitted', 'acknowledged', 'uncertain')
+							WHERE environment=? AND status IN ('prepared', 'submitted', 'acknowledged', 'uncertain')
 							ORDER BY rowid DESC
 							LIMIT 50
-						`);
+						`, args: [environment] });
 						for (const row of intentRows.rows as any[]) {
 							let tif = "";
 							let strategy = "";
@@ -5976,6 +5955,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 								strategy = String(ctxObj?.signal?.strategy || "");
 							} catch {}
 							intents.push({
+								contract: String(row.contract || ""),
 								clientOrderId: row.client_order_id ? String(row.client_order_id) : undefined,
 								orderId: row.order_id ? String(row.order_id) : undefined,
 								tif,
@@ -5984,13 +5964,13 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 						}
 					} catch {}
 					try {
-						const restingRows = await dbClient.execute(`
-							SELECT id, order_id, risk_profile, stop_loss, leverage, owner, strategy_version, intent_note, expires_at
+						const restingRows = await dbClient.execute({ sql: `
+							SELECT contract, id, order_id, risk_profile, stop_loss, leverage, owner, strategy_version, intent_note, expires_at
 							FROM llm_resting_orders
-							WHERE status IN ('preparing', 'open')
+							WHERE environment=? AND status IN ('preparing', 'open')
 							ORDER BY created_at DESC
 							LIMIT 20
-						`);
+						`, args: [environment] });
 						for (const row of restingRows.rows as any[]) {
 							const intentNote = String(row.intent_note || "");
 							const owner = row.owner ? String(row.owner).trim().toLowerCase() : "";
@@ -6005,6 +5985,7 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 											: undefined;
 							const leverage = Number(row.leverage);
 							intents.push({
+								contract: String(row.contract || ""),
 								clientOrderId: row.id ? String(row.id) : undefined,
 								orderId: row.order_id ? String(row.order_id) : undefined,
 								restingOrderId: row.id ? String(row.id) : undefined,
@@ -6020,16 +6001,17 @@ export function createApiRoutes(options: ApiRoutesOptions = {}) {
 						}
 					} catch {}
 					try {
-						const eqRestingRows = await dbClient.execute(`
-							SELECT id, order_id, strategy, leverage, stop_loss, expires_at
+						const eqRestingRows = await dbClient.execute({ sql: `
+							SELECT contract, id, order_id, strategy, leverage, stop_loss, expires_at
 							FROM tokenized_stock_resting_orders
-							WHERE execution_mode <> 'dry_run' AND status IN ('preparing', 'open')
+							WHERE environment=? AND execution_mode <> 'dry_run' AND status IN ('preparing', 'open')
 							ORDER BY created_at DESC
 							LIMIT 20
-						`);
+						`, args: [environment] });
 						for (const row of eqRestingRows.rows as any[]) {
 							const leverage = Number(row.leverage);
 							intents.push({
+								contract: String(row.contract || ""),
 								clientOrderId: row.id ? String(row.id) : undefined,
 								orderId: row.order_id ? String(row.order_id) : undefined,
 								restingOrderId: row.id ? String(row.id) : undefined,

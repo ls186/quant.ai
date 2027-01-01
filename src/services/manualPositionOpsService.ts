@@ -24,6 +24,7 @@ import { nativeProtectionPrefix } from "./nativeProtectionJournal";
 import { syncNativeTakeProfitForContract } from "./nativeTakeProfit";
 import { inspectAndApplyAccountSafety, latchAccountHalt, readEntryEvidence, assertAccountRiskIncreaseAllowed, effectiveAccountSafetyMode, getAccountHalt } from "./accountSafety";
 import { tryAcquireTradeExecution } from "../utils/tradeExecutionLock";
+import { exchangeOrderSymbol } from "../utils/exchangeIdentifier";
 import {
   cancelRestingOrderByAdmin,
   getActiveLlmRestingOrders,
@@ -1184,13 +1185,21 @@ export async function cancelUnifiedManualOrder(
   if (!orderId) return { success: false, message: "缺少挂单 ID" };
 
   // A. 先尝试本地 llm_resting_orders（含 4H-GTX / AI-GTX / Portfolio-GTX）
-  const localRes = await cancelRestingOrderByAdmin({ orderId, reason: params.reason || "dashboard_manual_cancel" }, { db, client });
+  const target = params.contract || params.symbol;
+  const symbol = target ? exchangeOrderSymbol(target) : "";
+  if ((target && !symbol) || (params.symbol && exchangeOrderSymbol(params.symbol) !== symbol))
+    return { success: false, state: "reconciling", message: "活动委托待核验" };
+  const localRes = await cancelRestingOrderByAdmin({ orderId, contract: target, reason: params.reason || "dashboard_manual_cancel" }, { db, client });
   if (localRes.found) return localRes;
 
   // B. 检查交易所活动挂单，严禁撤销原生止损保护单
   const openOrders = await client.getOpenOrders().catch(()=>null);
   if(!Array.isArray(openOrders)) return {success:false,state:"reconciling",message:"活动委托待核验"};
-  const matched = openOrders.find((o: any) => String(o?.id ?? o?.orderId ?? "") === orderId || String(o?.clientOrderId ?? "") === orderId);
+  const matches = openOrders.filter((o: any) =>
+    (!symbol || exchangeOrderSymbol(String(o?.contract ?? o?.symbol ?? "")) === symbol) &&
+    (String(o?.id ?? o?.orderId ?? "") === orderId || String(o?.clientOrderId ?? "") === orderId));
+  if (matches.length !== 1) return { success: false, state: "reconciling", message: "活动委托待核验" };
+  const matched = matches[0];
   if (matched && isProtectiveExchangeOrder(matched)) {
     return {
       success: false,

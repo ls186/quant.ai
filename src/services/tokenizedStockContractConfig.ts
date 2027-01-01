@@ -227,13 +227,13 @@ const DEFAULT_RISK_PERCENT = 0.5;
 const DEFAULT_STOP_ATR_MULT = 2.0;
 const DEFAULT_TP_R_MULTIPLE = 2.5;
 const DEFAULT_MAX_HOLDING_HOURS = 72;
-const DEFAULT_MAX_CONCURRENT_POSITIONS = 2;
+export const DEFAULT_MAX_CONCURRENT_POSITIONS = 2;
 const DEFAULT_DECISION_MODE: UsEquityDecisionMode = "quant_ai";
 const DEFAULT_WEEKEND_GUARD: UsEquityWeekendGuardMode = "block_new";
 const DEFAULT_MAX_SECTOR_POSITIONS = 1;
 const DEFAULT_BREAKEVEN_R_MULTIPLE = 1.2;
 const DEFAULT_RESTING_LIMIT_ENABLED = true;
-const DEFAULT_RESTING_MAX_CONCURRENT = 2;
+export const DEFAULT_RESTING_MAX_CONCURRENT = 2;
 const DEFAULT_RESTING_MAX_TTL_MINUTES = 120;
 const DEFAULT_RESTING_MAX_DISTANCE_PCT = 3.0;
 const DEFAULT_PREMARKET_GATE_MODE: UsEquityPreMarketGateMode = "balanced";
@@ -354,6 +354,15 @@ export function normalizeTokenizedStockContract(
 		baseSymbol,
 		quoteAsset: "USDT",
 	};
+}
+
+/** 持仓和活动开仓挂单按同一份合约名额计算，保证金仍逐笔累计。 */
+export function occupiedEquityContracts(...groups: ReadonlyArray<ReadonlyArray<{contract: string}>>) {
+	const contracts = new Set<string>();
+	for (const group of groups) {
+		for (const row of group) contracts.add(normalizeTokenizedStockContract(row.contract).contract);
+	}
+	return contracts;
 }
 
 export function parseTokenizedStockContractWatchlist(

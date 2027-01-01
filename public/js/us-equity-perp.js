@@ -260,7 +260,12 @@
 		if (!code) return t("不可开仓");
 		const key = String(code).trim();
 		const map = {
-			max_concurrent_positions: "并发持仓已满",
+			max_concurrent_positions: "美股合约名额已满",
+			duplicate_symbol_resting_order: "同一合约已有活动开仓挂单",
+			resting_cancel_not_allowed: "挂单不符合自动撤单条件",
+			resting_cancel_recheck: "撤单结果变化，等待重新评估",
+			resting_orders_unavailable: "开仓挂单状态未知，暂停开仓",
+			equity_position_recheck: "交易所美股持仓待核验，暂停开仓",
 			already_resting: "已有活动挂单",
 			already_held: "已有持仓",
 			sector_limit_exceeded: "同板块持仓已满",
@@ -440,17 +445,19 @@
 		// KPI 5: Open Positions & Resting Orders
 		const kpiPos = el("equity-kpi-positions");
 		const kpiPosSub = el("equity-kpi-positions-sub");
-		const openCount = Number(riskSummary.openPositions ?? data.state?.positions?.length ?? 0);
-		const restingCount = Number(riskSummary.activeRestingOrders ?? data.restingOrders?.length ?? 0);
+		const held = Number(riskSummary.heldContracts ?? riskSummary.openPositions ?? data.state?.positions?.length ?? 0);
+		const resting = Number(riskSummary.activeRestingOrders ?? data.restingOrders?.length ?? 0);
+		const occupied = Number(riskSummary.occupiedContracts ?? (held + resting));
 		const maxPos = Number(riskSummary.maxConcurrentPositions ?? settings.maxConcurrentPositions ?? 2);
-		if (kpiPos) kpiPos.textContent = `${openCount} / ${maxPos}`;
-		if (kpiPosSub) {
-			kpiPosSub.textContent = t("活动挂单 {resting} · 风险 {risk} USDT · 流水 {trades} 笔", {
-				resting: restingCount,
-				risk: fmtNum(riskSummary.totalRiskUsd || 0, 2),
-				trades: data.state?.trades?.length || 0,
-			});
-		}
+		const maxOrders = Number(riskSummary.restingMaxConcurrent ?? settings.restingMaxConcurrent ?? 2);
+		if (kpiPos) kpiPos.textContent = `${occupied} / ${maxPos}`;
+		setBound(kpiPosSub, "持仓 {held} · 挂单 {resting}/{max} · 剩余 {free}", {
+			held, resting, max: maxOrders, free: Math.max(0, maxPos - occupied),
+		});
+		setBound(el("equity-kpi-positions-risk"), "风险 {risk} USDT · 流水 {trades} 笔", {
+			risk: fmtNum(riskSummary.totalRiskUsd || 0, 2),
+			trades: data.state?.trades?.length || 0,
+		});
 
 		// KPI 6: Scheduler & Latest Cycle
 		const kpiSched = el("equity-kpi-scheduler");
@@ -961,6 +968,20 @@
 		}
 	}
 
+	function equityRestingActions(o) {
+		const modify = o.source === "exchange_external_order" ? "" :
+			`<button type="button" class="cyber-btn tokenized-mini-btn" data-equity-modify-resting-id="${esc(o.id)}" data-equity-modify-resting-sym="${esc(o.symbol)}">${esc(t("改价/延时"))}</button>`;
+		return `${modify}<button type="button" class="cyber-btn tokenized-mini-btn" data-equity-cancel-resting-id="${esc(o.id)}" data-equity-cancel-resting-sym="${esc(o.symbol)}">${esc(t("撤单"))}</button>`;
+	}
+
+	function findEquityRestingOrder(id, symbol) {
+		const orders = state.status?.restingOrders || state.status?.recentRestingOrders || [];
+		const matches = orders.filter(o => String(o.id) === String(id) &&
+			normalizeBaseEquitySym(o.symbol) === normalizeBaseEquitySym(symbol) &&
+			["open", "preparing", "uncertain"].includes(o.status));
+		return matches.length === 1 ? matches[0] : null;
+	}
+
 	function renderChartLinkedOrders() {
 		const listEl = el("equity-chart-orders-list");
 		const metaEl = el("equity-chart-orders-meta");
@@ -1009,8 +1030,7 @@
 					<span translate="no">@$${esc(fmtPrice(o.limitPrice))} · SL $${esc(fmtPrice(o.stopLoss))}${o.takeProfit ? ` · TP $${esc(fmtPrice(o.takeProfit))}` : ""} · ${esc(t("剩余 {min} 分", { min: remMin }))}</span>
 				</div>
 				<div class="equity-chart-order-actions">
-					<button type="button" class="cyber-btn tokenized-mini-btn" data-equity-modify-resting-id="${esc(o.id)}">${esc(t("改价/延时"))}</button>
-					<button type="button" class="cyber-btn tokenized-mini-btn" data-equity-cancel-resting-id="${esc(o.id)}" data-equity-cancel-resting-sym="${esc(o.symbol)}">${esc(t("撤单"))}</button>
+					${equityRestingActions(o)}
 				</div>
 			</div>`;
 		});
@@ -1021,7 +1041,7 @@
 		if (!raw) return "";
 		const text = String(raw).trim();
 		return text.replace(
-			/\b(max_concurrent_positions|already_resting|already_held|sector_limit_exceeded|spread_too_wide|below_min_notional|depth_insufficient|session_closed|overnight_entries_disabled|pre_weekend_guard|premarket_gate_paused|premarket_event_symbol_blocked|premarket_macro_bias_blocked|premarket_stock_htf_blocked|context_no_new_position|context_event_risk_high|insufficient_available_cash|reference_required|reference_deviation_too_wide|module_disabled|live_gate_closed|live_env_gate_closed|max_concurrent_resting_orders|resting_limit_disabled|equity_proxy_stop_cooldown|equity_proxy_cooldown_unavailable|xsec_capacity_or_pair_unavailable|invalid_passive_limit_price|limit_too_far|session_disallows_new_entries|llm_call_failed)\b/g,
+			/\b(max_concurrent_positions|duplicate_symbol_resting_order|resting_cancel_not_allowed|resting_cancel_recheck|resting_orders_unavailable|equity_position_recheck|already_resting|already_held|sector_limit_exceeded|spread_too_wide|below_min_notional|depth_insufficient|session_closed|overnight_entries_disabled|pre_weekend_guard|premarket_gate_paused|premarket_event_symbol_blocked|premarket_macro_bias_blocked|premarket_stock_htf_blocked|context_no_new_position|context_event_risk_high|insufficient_available_cash|reference_required|reference_deviation_too_wide|module_disabled|live_gate_closed|live_env_gate_closed|max_concurrent_resting_orders|resting_limit_disabled|equity_proxy_stop_cooldown|equity_proxy_cooldown_unavailable|xsec_capacity_or_pair_unavailable|invalid_passive_limit_price|limit_too_far|session_disallows_new_entries|llm_call_failed)\b/g,
 			(code) => budgetReasonLabel(code),
 		);
 	}
@@ -2120,7 +2140,7 @@
 								? "equity-badge-bad"
 								: "equity-badge-warn";
 				const actionCell = isActive
-					? `<span class="portfolio-action-group"><button type="button" class="cyber-btn tokenized-mini-btn" data-equity-modify-resting-id="${esc(o.id)}">${esc(t("改价/延时"))}</button><button type="button" class="cyber-btn tokenized-mini-btn" data-equity-cancel-resting-id="${esc(o.id)}" data-equity-cancel-resting-sym="${esc(o.symbol)}">${esc(t("撤单"))}</button></span>`
+					? `<span class="portfolio-action-group">${equityRestingActions(o)}</span>`
 					: `<span class="text-dim">${esc(formatEquitySourceLabel(o.cancelReason))}</span>`;
 				return `<tr>
 					<td translate="no"><strong>${esc(o.symbol)}</strong></td>
@@ -2195,8 +2215,10 @@
 
 	async function cancelRestingOrder(id, symbol) {
 		if (!id) return;
-		const matchedOrder = (state.status?.restingOrders || []).find((o) => String(o.id) === String(id));
-		if (matchedOrder && matchedOrder.source === "exchange_external_order" && window.PositionOpsDrawer?.cancelOrder) {
+		const matchedOrder = findEquityRestingOrder(id, symbol);
+		if (!matchedOrder) return toast("待核验", t("未找到活动委托，请核对成交记录"), "warning");
+		if (matchedOrder.source === "exchange_external_order") {
+			if (!window.PositionOpsDrawer?.cancelOrder) return;
 			await window.PositionOpsDrawer.cancelOrder({
 				id: matchedOrder.exchangeOrderId || matchedOrder.id,
 				symbol: matchedOrder.symbol || symbol,
@@ -2555,8 +2577,8 @@
 			disabled:tr("策略未启用","Disabled"),outside_window:tr("非再平衡时段","Outside window"),
 			insufficient:tr("有效样本不足","Insufficient sample"),not_due:tr("未到再平衡日","Not due")};
 		const proxy={aligned:tr("已对齐","Aligned"),misaligned:tr("时间未对齐，跳过信号","Not aligned · Signal skipped"),pending:tr("缺少数据","Unavailable"),unused:tr("本轮未使用","Unused")};
-		const lines=[tr("常规上限","Standard limits")+" · "+tr("并发","Concurrent")+" "+limits.concurrent+" / "+tr("每行业","Per sector")+" "+limits.sector];
-		if(limits.xsecEnabled)lines.push(tr("横截面动量","Cross-sectional momentum")+" · "+tr("并发","Concurrent")+" "+limits.xsecConcurrent+" / "+tr("豁免行业上限","Sector limit waived"));
+		const lines=[tr("共享合约上限","Shared contract limit")+" "+limits.concurrent+" / "+tr("每行业","Per sector")+" "+limits.sector];
+		if(limits.xsecEnabled)lines.push(tr("横截面动量 · 共用合约名额，豁免行业上限","Cross-sectional momentum · Shared contract slots, sector limit waived"));
 		if(limits.proxyEnabled)lines.push(tr("加密代理 · BTC 仅作只读基准，COIN 适用时段例外","Crypto proxy · BTC read-only, session exception for COIN"));
 		const title=preview?tr("待保存 · 授权范围供数","Unsaved · Authorized strategy data"):active?tr("已配置 · 授权范围供数","Configured · Authorized strategy data"):tr("策略供数 · 原独立链路","Strategy data · Original source");
 		target.innerHTML=`<div class="eo-head"><strong>${title}</strong>${report?'<span>'+tr("最近评估","Last evaluation")+' · '+new Date(report.at).toLocaleString()+'</span>':''}</div>
@@ -3029,8 +3051,8 @@
 			const modRestBtn = event.target.closest("[data-equity-modify-resting-id]");
 			if (modRestBtn) {
 				event.stopPropagation();
-				const ord = (state.status?.restingOrders || state.status?.recentRestingOrders || []).find((o) => o.id === modRestBtn.dataset.equityModifyRestingId);
-				if (ord && window.PositionOpsDrawer) {
+				const ord = findEquityRestingOrder(modRestBtn.dataset.equityModifyRestingId, modRestBtn.dataset.equityModifyRestingSym);
+				if (ord && ord.source !== "exchange_external_order" && window.PositionOpsDrawer) {
 					window.PositionOpsDrawer.openModifyRestingOrder({ ...ord, source: "us_equity_resting", isEquity: true });
 				}
 				return;
@@ -3207,7 +3229,7 @@
 			renderContext();
 			observationForm();
 			renderWatchlistRecommendation();
-			populateConfigForm();
+			applyConfigLockState();
 			window.QuantI18n?.apply?.(root);
 			const labEl = el("us-equity-lab");
 			if (labEl) window.QuantI18n?.apply?.(labEl);

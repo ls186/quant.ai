@@ -6,3 +6,8 @@ export function exchangeIdentifier(value: unknown): string {
   if (!result || result === "[object Object]") throw new Error("交易所标识格式无效");
   return result;
 }
+
+/** The same USDT perpetual may be identified by its base or by the venue's contract notation. */
+export function exchangeOrderSymbol(contract: string): string {
+  return contract.trim().replace(/[_-]?USDT(-SWAP)?$/i, "").toUpperCase();
+}

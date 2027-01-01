@@ -11,6 +11,7 @@ import {installRestingProjection,restingStillEnabled} from "../portfolio/resting
 import {portfolioApproval,acquireAdmission,staleDecision,type Admission} from "../portfolio/admission";
 import { getDecisionExecutionState } from "../utils/decisionExecutionContext";
 import { normalizeBaseSymbol } from "../utils/indicators";
+import { exchangeOrderSymbol } from "../utils/exchangeIdentifier";
 import { getAiLoopMaxLeverage, getAiLoopMaxPositions, isQuantManagedPosition } from "../quant/quantPositionOwnership";
 import { isTradingLoopsEnabled } from "../system/tradingLoopsSwitch";
 import { dispatchExecutionGuard } from "./decisionDispatch";
@@ -834,7 +835,7 @@ export async function cancelLlmRestingLimitOrder(
  * 管理员手工撤销活动 GTX 挂单（覆盖 4H 中长线 / LLM / Portfolio 全部来源，完整复用终态核验与末毫秒部分成交结算闭环）
  */
 export async function cancelRestingOrderByAdmin(
-  params: { orderId: string; reason?: string },
+  params: { orderId: string; contract?: string; reason?: string },
   deps: { db?: Client; client?: IExchangeClient } = {},
 ): Promise<{ success: boolean; found: boolean; state?: string; status?: string; symbol?: string; message: string }> {
   const db = deps.db ?? defaultDb;
@@ -847,7 +848,12 @@ export async function cancelRestingOrderByAdmin(
     sql: "SELECT * FROM llm_resting_orders WHERE environment=? AND status IN ('open','preparing','uncertain') AND (id=? OR order_id=?)",
     args: [envId, targetKey, targetKey],
   });
-  const order = res.rows[0] as unknown as RestingLimitOrderRecord | undefined;
+  const symbol = params.contract && exchangeOrderSymbol(params.contract);
+  const matches = symbol
+    ? res.rows.filter(row => exchangeOrderSymbol(String(row.contract)) === symbol)
+    : res.rows;
+  if (matches.length > 1) return { success: false, found: true, state: "reconciling", message: "活动委托待核验" };
+  const order = matches[0] as unknown as RestingLimitOrderRecord | undefined;
   if (!order) return { success: false, found: false, message: "未找到对应的本地活动挂单" };
 
   const release = tryAcquireTradeExecution(order.symbol, false);
@@ -902,6 +908,7 @@ export async function modifyRestingOrderByAdmin(
     sql: "SELECT * FROM llm_resting_orders WHERE environment=? AND status='open' AND (id=? OR order_id=?)",
     args: [envId, targetKey, targetKey],
   });
+  if (res.rows.length > 1) return { success: false, found: true, state: "reconciling", message: "活动委托待核验" };
   const order = res.rows[0] as unknown as RestingLimitOrderRecord | undefined;
   if (!order) return { success: false, found: false, message: "未找到可修改的活动挂单" };
 

@@ -20,6 +20,7 @@ Object.assign(process.env, {
 	TOKENIZED_STOCK_CONTRACT_WATCHLIST: bases.join(","),
 	TOKENIZED_STOCK_CONTRACT_EXECUTION_MODE: "dry_run",
 	TOKENIZED_STOCK_CONTRACT_BUDGET_USDT: "500",
+	TOKENIZED_STOCK_CONTRACT_MAX_CONCURRENT_POSITIONS: "6",
 	TOKENIZED_STOCK_CONTRACT_DECISION_MODE: "quant_only",
 	TOKENIZED_STOCK_CONTRACT_ENABLED_STRATEGIES:
 		"xsec_momentum,crypto_proxy_zscore",
@@ -250,7 +251,7 @@ try {
 	const planner = await import("../../src/services/tokenizedStockPortfolioPlanner");
 	await planner.listTokenizedStockCycles(1);
 	const cap=after.xsecCapacity!;
-	assert.equal(cap.maxConcurrentPositions,Math.max(6,after.account.maxConcurrentPositions));
+	assert.equal(cap.maxConcurrentPositions,6);
 	assert.equal(cap.remainingPositionSlots,cap.maxConcurrentPositions);
 	assert(cap.remainingMarginUsdt>=350);
 	assert.equal(cap.targetShortfall,0);
@@ -320,6 +321,29 @@ try {
 	assert.notEqual(pair.actions[0].side, pair.actions[1].side);
 	assert.equal(pair.status,"cancelled");
 	assert.deepEqual((await db.execute("SELECT status FROM tokenized_stock_resting_orders")).rows.map(r=>r.status),["cancelled"]);
+	// The ranking and per-leg sizing stay the same when only a single pair fits.
+	const {setRuntimeConfigOverrides,clearRuntimeConfigOverrides}=await import("../../src/utils/runtimeConfig");
+	const limitKey = "TOKENIZED_STOCK_CONTRACT_MAX_CONCURRENT_POSITIONS";
+	setRuntimeConfigOverrides({[limitKey]:"2"});
+	const small = await capture({client, nowMs:now});
+	assert.equal(small.account.maxConcurrentPositions,2);
+	assert.equal(small.xsecCapacity?.maxConcurrentPositions,2);
+	assert.equal(small.xsecCapacity?.maxBalancedTargetLegs,2);
+	assert.deepEqual(small.xsecTargets,after.xsecTargets);
+	const leaders = small.candidates.filter(c=>c.budget.ok && c.quantSignal?.strategy==="xsec_momentum");
+	assert(leaders.length >= 2 && leaders.every(c=>c.xsecBatchSymbols?.length===2));
+	for (const c of leaders) assert.equal(c.budget.quantity, ranked.find(t=>t.symbol===c.symbol)!.budget.quantity);
+	const restingKey="TOKENIZED_STOCK_CONTRACT_RESTING_MAX_CONCURRENT";
+	setRuntimeConfigOverrides({[restingKey]:"1"});
+	const oneOrder = await capture({client,nowMs:now});
+	assert.equal(oneOrder.xsecCapacity?.remainingOrderSlots,1);
+	assert.equal(oneOrder.xsecCapacity?.remainingPositionSlots,2);
+	assert(!oneOrder.candidates.some(c=>c.xsecBatchSymbols?.length),"one GTX slot cannot start a pair");
+	const batchReview = planner.adjudicateUsEquityPlan({...small,account:oneOrder.account},{
+		mode:"enter",select:{symbol:leaders[0].symbol,side:leaders[0].side,confidence:1},
+	});
+	assert(!batchReview.plan.select && batchReview.rejectedReasons.includes("max_concurrent_resting_orders"));
+	clearRuntimeConfigOverrides([restingKey]);
 	const partialLong = ranked.find(c => c.side === "long")!;
 	await db.execute({sql: `INSERT INTO tokenized_stock_contract_positions
 		(position_id,asset_class,symbol,contract,side,status,leverage,quantity,entry_price,mark_price,margin_usdt,notional_usdt,stop_loss,opened_at,updated_at,source,metadata_json)
@@ -345,7 +369,87 @@ try {
 				after.asOfIso,after.asOfIso,"us_equity_quant:"+strategy,JSON.stringify({executionMode:"dry_run",strategy,requestedEntryQuantity:1})]});
 	};
 	await hold("pair-short",pairedShort.symbol,"short","xsec_momentum",6);
+	const capped = await capture({client,nowMs:now});
+	assert.equal(capped.account.openCount,2);
+	assert.equal(capped.xsecCapacity?.remainingPositionSlots,0);
+	assert(!capped.candidates.some(c=>c.budget.ok || c.xsecBatchSymbols?.length));
+	assert.equal(capped.strategyExits?.length ?? 0,0);
+	const spare = leaders.find(c=>!capped.holdings.some(h=>h.contract===c.contract))!;
+	const stale = {...capped, candidates:small.candidates, xsecCapacity:after.xsecCapacity};
+	const proposal = {mode:"enter", select:{symbol:spare.symbol,side:spare.side,confidence:1}};
+	for (const xsecCapacity of [stale.xsecCapacity, undefined]) {
+		const review = planner.adjudicateUsEquityPlan({...stale,xsecCapacity},proposal);
+		assert(!review.plan.select && review.rejectedReasons.includes("max_concurrent_positions"));
+	}
+	const riskForSpare = async (strategy:string) => (await trading.evaluateTokenizedStockContractRisk({
+		strategy, symbol:spare.symbol, side:spare.side, marginUsdt:10, leverage:2, confidence:0.8,
+		market:{price:95,bid:94.99,ask:95.01,markPrice:95,referencePrice:95,depthUsdt:1e5},
+	})).reasons.some(r=>r.reasonCode==="max_concurrent_positions");
+	assert(await riskForSpare("xsec_momentum"));
+	assert(await riskForSpare("us_equity_quant_ai:xsec_momentum"));
+	assert(await riskForSpare("dashboard_manual"));
+	setRuntimeConfigOverrides({[limitKey]:"3"});
+	const three = await capture({client,nowMs:now});
+	assert.equal(three.account.maxConcurrentPositions,3);
+	assert.equal(three.xsecCapacity?.remainingPositionSlots,1);
+	assert(!three.candidates.some(c=>c.xsecBatchSymbols?.length),"one free contract cannot start a pair");
+	assert(!await riskForSpare("dashboard_manual"),"the third contract may be used by a single-leg entry");
+	setRuntimeConfigOverrides({[limitKey]:"2"});
+	const fullCycle=await planner.runUsEquityPortfolioCycle({client,nowMs:now+1000});
+	assert.equal(fullCycle.actions.length,0,"a full portfolio cannot place a second pair");
 	await hold("unrelated","OTHERUSDT","long","crypto_proxy_zscore",10.5843);
+	const over = await capture({client,nowMs:now});
+	assert.equal(over.account.openCount,3);
+	assert.equal(over.xsecCapacity?.remainingPositionSlots,0);
+	assert(!over.candidates.some(c=>c.budget.ok));
+	assert.equal(over.strategyExits?.length ?? 0,0,"lower cap must not liquidate existing positions");
+	assert(await riskForSpare("xsec_momentum"));
+	// Reuse the cancelled fixture as a manual resting order. Its margin always
+	// counts, but it only occupies an extra slot for a different contract.
+	setRuntimeConfigOverrides({[limitKey]:"4"});
+	const resting = async (symbol:string, status:string) => {
+		await db.execute({
+			sql:"UPDATE tokenized_stock_resting_orders SET symbol=?, contract=?, strategy=NULL, source='dashboard_manual_gtx', status=? WHERE id=?",
+			args:[symbol,symbol.replace("USDT","_USDT"),status,pair.actions[0].intentId!],
+		});
+	};
+	await resting(partialLong.symbol,"open");
+	const duplicateContract = await capture({client,nowMs:now});
+	assert.equal(duplicateContract.xsecCapacity?.remainingPositionSlots,1);
+	assert(duplicateContract.account.usedMarginUsdt > over.account.usedMarginUsdt);
+	assert(!await riskForSpare("dashboard_manual"));
+	for (const status of ["preparing","uncertain","open"]) {
+		await resting("EXTRAUSDT",status);
+		assert(await riskForSpare("xsec_momentum"), status);
+		const occupied = await capture({client,nowMs:now});
+		assert.equal(occupied.xsecCapacity?.remainingPositionSlots,0);
+		assert(!occupied.candidates.some(c=>c.budget.ok));
+		const order=occupied.restingOrders[0];
+		const cancel={orderId:order.id,action:"cancel",reason:"结构失效"};
+		const manual=planner.adjudicateUsEquityPlan(occupied,{mode:"manage",orderReviews:[cancel]});
+		assert(!manual.plan.orderReviews?.length,"AI may not cancel a manual or unconfirmed order");
+		if (status!=="open") continue;
+		const snapshot={
+			...occupied, holdings:occupied.holdings.slice(0,1),
+			restingOrders:[{...order,canCancel:true}],
+			account:{...occupied.account,openCount:1,restingCount:1,maxConcurrentPositions:2,restingMaxConcurrent:1},
+			candidates:[{...spare,xsecBatchSymbols:undefined,
+				quantSignal:{...spare.quantSignal!,strategy:"ibs_rsi2_daily" as const,preferMarketExecution:false}}],
+		};
+		const replace={...proposal,orderReviews:[cancel]};
+		const full=planner.adjudicateUsEquityPlan(snapshot,replace);
+		assert.equal(full.plan.orderReviews?.length,1);
+		assert(!full.plan.select && full.rejectedReasons.includes("max_concurrent_positions"),"a cancellation request releases nothing");
+		const room={...snapshot,account:{...snapshot.account,maxConcurrentPositions:3}};
+		assert.equal(planner.adjudicateUsEquityPlan(room,proposal).plan.select?.execution,"market","a full GTX quota alone cannot block an immediate entry");
+		const limit=planner.adjudicateUsEquityPlan(room,{...replace,select:{...proposal.select,execution:"limit",limitPrice:spare.quantSignal?.suggestedLimitPrice}});
+		assert(!limit.plan.select && limit.rejectedReasons.includes("max_concurrent_resting_orders"));
+		const released={...snapshot,restingOrders:[],account:{...snapshot.account,restingCount:0}};
+		assert.equal(planner.adjudicateUsEquityPlan(released,proposal).plan.select?.execution,"market");
+	}
+	await resting("EXTRAUSDT","cancelled");
+	assert(!await riskForSpare("xsec_momentum"));
+	clearRuntimeConfigOverrides([limitKey]);
 	const second = await capture({client,nowMs:now});
 	assert.equal(second.account.openCount,3);
 	assert.equal(second.xsecCapacity?.remainingPositionSlots,3);

@@ -10,6 +10,7 @@ import {
 	type UsEquityPreMarketGateMode,
 	type UsEquityQuantStrategyId,
 	type UsEquityWeekendGuardMode,
+	DEFAULT_RESTING_MAX_CONCURRENT,
 	getTokenizedStockContractSettings,
 	getUsEquitySector,
 	normalizeTokenizedStockContract,
@@ -55,6 +56,7 @@ import {
 	loadExternalUsEquitySma200Map,
 	resolveThreeEngineTargetNotional,
 } from "./usEquityThreeEngines";
+import { XSEC_RANKS_PER_SIDE, xsecBatch } from "./xsecExecution";
 
 export type UsEquityBacktestExecutionStyle = "market" | "gtx";
 
@@ -69,6 +71,7 @@ export interface UsEquityBacktestInput {
 	breakevenRMultiple?: number;
 	maxHoldingHours?: number;
 	maxConcurrentPositions?: number;
+	restingMaxConcurrent?: number;
 	maxSectorPositions?: number;
 	folds?: number;
 	executionStyle?: UsEquityBacktestExecutionStyle;
@@ -156,6 +159,7 @@ export interface UsEquityBacktestParams {
 	breakevenRMultiple: number;
 	maxHoldingHours: number;
 	maxConcurrentPositions: number;
+	restingMaxConcurrent?: number;
 	maxSectorPositions: number;
 	folds: number;
 	executionStyle: UsEquityBacktestExecutionStyle;
@@ -499,6 +503,7 @@ export function validateUsEquityBacktestInput(
 		breakevenRMultiple?: number;
 		maxHoldingHours?: number;
 		maxConcurrentPositions?: number;
+		restingMaxConcurrent?: number;
 		maxSectorPositions?: number;
 		enabledStrategies?: UsEquityQuantStrategyId[];
 		weekendGuardMode?: UsEquityWeekendGuardMode;
@@ -550,6 +555,9 @@ export function validateUsEquityBacktestInput(
 		maxHoldingHours: Math.round(clamp(Number(input.maxHoldingHours ?? (defaults?.maxHoldingHours ?? 72)), 4, 480)),
 		maxConcurrentPositions: Math.round(
 			clamp(Number(input.maxConcurrentPositions ?? (defaults?.maxConcurrentPositions ?? 3)), 1, 10),
+		),
+		restingMaxConcurrent: Math.round(
+			clamp(Number(input.restingMaxConcurrent ?? defaults?.restingMaxConcurrent ?? DEFAULT_RESTING_MAX_CONCURRENT), 1, 8),
 		),
 		maxSectorPositions: Math.round(
 			clamp(Number(input.maxSectorPositions ?? (defaults?.maxSectorPositions ?? 2)), 1, 6),
@@ -688,6 +696,7 @@ export async function runUsEquityBacktest(
 		breakevenRMultiple: settings.breakevenRMultiple,
 		maxHoldingHours: settings.maxHoldingHours,
 		maxConcurrentPositions: settings.maxConcurrentPositions,
+		restingMaxConcurrent: settings.restingMaxConcurrent,
 		maxSectorPositions: settings.maxSectorPositions,
 		enabledStrategies: settings.enabledStrategies,
 		weekendGuardMode: settings.weekendGuardMode,
@@ -917,10 +926,8 @@ export async function runUsEquityBacktest(
 		return count;
 	};
 
-	// 与实盘 tokenizedStockContractLoop / planner 对齐：启用横截面 L3/S3 时有效并发上限至少 6（避免默认 3 退化为 L1/S1）
-	const effectiveMaxConcurrentPositions = hasXSecStrategy
-		? Math.max(6, params.maxConcurrentPositions)
-		: params.maxConcurrentPositions;
+	const effectiveMaxConcurrentPositions = params.maxConcurrentPositions;
+	const maxResting = params.restingMaxConcurrent ?? settings.restingMaxConcurrent;
 
 	const canAllocatePosition = (
 		sectorId: string,
@@ -1057,7 +1064,7 @@ export async function runUsEquityBacktest(
 			xsecActivePlan = computeCrossSectionalMomentumPlan({
 				rthDailyBySymbol: dailyMap,
 				lookbackDays: 20,
-				topK: Math.min(3, Math.max(1, Math.floor(effectiveMaxConcurrentPositions / 2))),
+				topK: XSEC_RANKS_PER_SIDE,
 				stopAtrMult: Math.max(3.0, params.stopAtrMult),
 			});
 			if (xsecActivePlan) {
@@ -1577,8 +1584,33 @@ export async function runUsEquityBacktest(
 
 		candidates.sort((a, b) => b.sig.score - a.sig.score || (b.sig.edgeBps ?? 0) - (a.sig.edgeBps ?? 0));
 
-		for (const { st, sig, gateScale, customSizeMult } of candidates) {
+		// Allocate one ranked batch at the first eligible xsec signal. Higher-scoring
+		// strategies have already reserved their slots, including unfilled GTX orders.
+		let xsecPlanned = false;
+		for (let i = 0; i < candidates.length; i++) {
 			if (openPositions.size + pendingOrders.size >= effectiveMaxConcurrentPositions) break;
+			if (!xsecPlanned && candidates[i].sig.strategy === "xsec_momentum") {
+				xsecPlanned = true;
+				const remaining = candidates.slice(i);
+				const eligible = remaining.filter(c => c.sig.strategy === "xsec_momentum" &&
+					!openPositions.has(c.st.symbol) && !pendingOrders.has(c.st.symbol));
+				const held = [...openPositions.values()].filter(p => p.strategy === "xsec_momentum");
+				const freeContracts = effectiveMaxConcurrentPositions - openPositions.size - pendingOrders.size;
+				const slots = params.executionStyle === "gtx" ? Math.min(freeContracts, maxResting - pendingOrders.size) : freeContracts;
+				const entries = eligible.map(c => ({ symbol:c.st.symbol, side:c.sig.side, candidate:c }));
+				let selected: typeof entries = [];
+				if (![...pendingOrders.values()].some(p => p.strategy === "xsec_momentum")) {
+					for (const leader of entries) {
+						selected = xsecBatch(leader, entries.filter(c => c !== leader), held, slots);
+						if (selected.length) break;
+					}
+				}
+				candidates.splice(i, remaining.length, ...selected.map(c => c.candidate),
+					...remaining.filter(c => c.sig.strategy !== "xsec_momentum"));
+				if (i >= candidates.length) break;
+			}
+			const { st, sig, gateScale, customSizeMult } = candidates[i];
+			if (openPositions.has(st.symbol) || pendingOrders.has(st.symbol)) continue;
 			if (sig.strategy !== "xsec_momentum" && sectorCount(st.sectorId) >= params.maxSectorPositions) continue;
 			const baseSessionMult =
 				sig.strategy === "crypto_proxy_zscore" || sig.strategy === "xsec_momentum"
@@ -1587,6 +1619,7 @@ export async function runUsEquityBacktest(
 			const effectiveSizeMult = baseSessionMult * gateScale * (customSizeMult ?? 1);
 
 			if (params.executionStyle === "gtx" && !sig.preferMarketExecution) {
+				if (pendingOrders.size >= maxResting) continue;
 				const fallbackLimit =
 					sig.side === "long"
 						? Number((sig.entry * 0.9985).toFixed(4))

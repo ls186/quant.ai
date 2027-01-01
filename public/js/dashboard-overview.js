@@ -75,15 +75,15 @@
     function collectMergedOrders() {
         const merged = [];
         const seen = new Set();
-        const markSeen = (...ids) => {
+        const markSeen = (sym, ...ids) => {
             for (const raw of ids) {
                 const v = String(raw || '').trim();
-                if (v) seen.add(v);
+                if (v) seen.add(`${sym}:${v}`);
             }
         };
-        const hasSeen = (...ids) => ids.some((raw) => {
+        const hasSeen = (sym, ...ids) => ids.some((raw) => {
             const v = String(raw || '').trim();
-            return v && seen.has(v);
+            return v && seen.has(`${sym}:${v}`);
         });
         const isProtectedOrder = (o) => window.PositionOpsDrawer?.isProtectiveOrder
             ? window.PositionOpsDrawer.isProtectiveOrder(o)
@@ -93,7 +93,7 @@
             if (!o) continue;
             const sym = String(o.symbol || '').replace(/_USDT$/i, '').replace(/USDT$/i, '').toUpperCase();
             if (!sym) continue;
-            markSeen(o.id, o.restingOrderId, o.clientOrderId);
+            markSeen(sym, o.id, o.restingOrderId, o.clientOrderId);
             const priceNum = Number(o.price) > 0 ? Number(o.price) : Number(o.stopPrice);
             const source = String(o.source || 'exchange');
             const strategy = String(o.strategy || '');
@@ -149,10 +149,9 @@
 
         for (const o of state.midtermRestingOrders) {
             if (!o) continue;
-            if (hasSeen(o.id, o.orderId)) continue;
-            markSeen(o.id, o.orderId);
             const sym = String(o.symbol || '').replace(/_USDT$/i, '').replace(/USDT$/i, '').toUpperCase();
-            if (!sym) continue;
+            if (!sym || hasSeen(sym, o.id, o.orderId)) continue;
+            markSeen(sym, o.id, o.orderId);
             merged.push({
                 symbol: sym,
                 contract: `${sym}_USDT`,
@@ -173,10 +172,9 @@
         const eqOrders = (window.UsEquityPerp?.getState?.()?.status?.restingOrders || [])
             .filter((o) => ['open', 'preparing', 'uncertain'].includes(String(o.status || '')));
         for (const o of eqOrders) {
-            if (hasSeen(o.id, o.orderId, o.exchangeOrderId)) continue;
-            markSeen(o.id, o.orderId, o.exchangeOrderId);
             const sym = String(o.symbol || '').replace(/_USDT$/i, '').replace(/USDT$/i, '').toUpperCase();
-            if (!sym) continue;
+            if (!sym || hasSeen(sym, o.id, o.orderId, o.exchangeOrderId)) continue;
+            markSeen(sym, o.id, o.orderId, o.exchangeOrderId);
             const isExt = o.source === 'exchange_external_order';
             merged.push({
                 symbol: sym,

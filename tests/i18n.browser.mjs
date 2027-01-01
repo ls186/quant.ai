@@ -9,6 +9,7 @@ const errors = [];
 const logins = [];
 const writes = [];
 let diagnosticReads = 0;
+const privateDashboardReads = [];
 let accountHalt;
 const pendingStop = 'equity_resting_emergency_stop_unconfirmed:NVDAUSDT:fixture-position';
 function diagnosticsFixture() {
@@ -71,6 +72,10 @@ try {
             return existsSync(path) ? route.fulfill({ path }) : route.fulfill({ status: 404 });
         }
         if (request.method() !== 'GET') writes.push(url.pathname);
+        if (['/api/history', '/api/scanner/symbol-filter'].includes(url.pathname)) {
+            privateDashboardReads.push(url.pathname);
+            return route.fulfill({ json: { success: true, history: [], config: {} } });
+        }
         if (url.pathname === '/api/ops/diagnostics') {
             assert.equal(request.method(),'GET');
             assert.equal(request.headers().authorization,'Bearer mock-session');
@@ -234,9 +239,13 @@ try {
     await page.reload();
     await password.waitFor();
     assert.equal(await login.inputValue(), 'en-US');
+    assert.deepEqual(privateDashboardReads, [], 'No chart or scanner requests before sign-in');
     assert.equal(await page.locator('#login-modal .modal-content').evaluate(el => el.scrollWidth <= el.clientWidth), true);
+    const historyReady = page.waitForResponse(r => new URL(r.url()).pathname === '/api/history');
+    const symbolsReady = page.waitForResponse(r => new URL(r.url()).pathname === '/api/scanner/symbol-filter');
     await password.fill('valid');
     await page.click('#btn-confirm');
+    await Promise.all([historyReady, symbolsReady]);
     await page.locator('#dashboard-workspace').waitFor();
     assert.equal(await text('#login-btn'), 'Sign out');
     assert.equal(await text('#overview-title'), 'Trading overview');

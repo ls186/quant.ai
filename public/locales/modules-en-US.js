@@ -299,6 +299,8 @@ window.QuantModuleEnglish = Object.freeze({
     "美股周末防跳空策略": "Weekend gap protection for US equities",
     "美股单笔风险预算（%）": "US equity risk per trade (%)",
     "美股最大并发持仓数": "Concurrent US equity position limit",
+    "美股永续同时持仓与活动挂单数已达上限 @": "US equity positions and active entry orders have reached the @-contract limit",
+    "当前美股活动挂单已达上限 (@/@)。": "US equity entry order limit reached (@/@).",
     "美股移动保本触发倍数（R）": "US equity trailing breakeven trigger (R)",
     "组合 AI 注入 BTC/ETH 公开期权宏观波动率背景": "Include BTC and ETH options volatility in portfolio AI",
     "4H 双引擎趋势直通总开关（EMA20 GTX + Keltner 突破）": "Enable both 4H engines (EMA20 GTX and Keltner breakout)",

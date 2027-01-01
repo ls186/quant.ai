@@ -148,7 +148,7 @@ export function limits(
 	return {
 		concurrent: s.maxConcurrentPositions,
 		sector: s.maxSectorPositions,
-		xsecConcurrent: Math.max(6, s.maxConcurrentPositions),
+		xsecConcurrent: s.maxConcurrentPositions,
 		xsecEnabled: s.enabledStrategies.includes("xsec_momentum"),
 		proxyEnabled: s.enabledStrategies.includes("crypto_proxy_zscore"),
 	};

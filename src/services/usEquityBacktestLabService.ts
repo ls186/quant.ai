@@ -814,11 +814,7 @@ export async function previewUsEquityBacktestApply(
 		{
 			key: "TOKENIZED_STOCK_CONTRACT_RESTING_MAX_CONCURRENT",
 			label: "最大并发被动挂单数",
-			nextValue: String(
-				p.executionStyle === "gtx"
-					? Math.max(2, Math.min(8, p.maxConcurrentPositions))
-					: settings.restingMaxConcurrent,
-			),
+			nextValue: String(p.restingMaxConcurrent ?? settings.restingMaxConcurrent),
 			fallback: String(settings.restingMaxConcurrent),
 			kind: "number",
 		},
@@ -833,6 +829,10 @@ export async function previewUsEquityBacktestApply(
 
 	const diffs: UsEquityBacktestApplyDiffItem[] = [];
 	for (const spec of specs) {
+		// A legacy replay has no evidence of a separate resting limit.
+		if (spec.key === "TOKENIZED_STOCK_CONTRACT_RESTING_MAX_CONCURRENT" &&
+			(p.executionStyle !== "gtx" || !Number.isInteger(p.restingMaxConcurrent) ||
+				Number(p.restingMaxConcurrent) < 1 || Number(p.restingMaxConcurrent) > 8)) continue;
 		const cur = await readLiveConfigValue(db, spec.key, spec.fallback);
 		const changed = normalizeVal(cur, spec.kind) !== normalizeVal(spec.nextValue, spec.kind);
 		diffs.push({

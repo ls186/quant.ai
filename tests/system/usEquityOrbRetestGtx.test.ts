@@ -230,9 +230,12 @@ async function main() {
 			} as any,
 			db,
 		);
-		await applyUsEquityBacktestToLive("eqbt_b2_ttl_test", { force: false }, db);
+		// An old run without a resting limit cannot derive it from the position cap.
+		process.env.TOKENIZED_STOCK_CONTRACT_RESTING_MAX_CONCURRENT = "1";
+		const applied = await applyUsEquityBacktestToLive("eqbt_b2_ttl_test", { force: false }, db);
 		assert.equal(await getRuntimeNumber("TOKENIZED_STOCK_CONTRACT_RESTING_MAX_TTL_MINUTES", 0), 60);
-		assert.equal(await getRuntimeNumber("TOKENIZED_STOCK_CONTRACT_RESTING_MAX_CONCURRENT", 0), 3);
+		assert(!applied.appliedKeys.includes("TOKENIZED_STOCK_CONTRACT_RESTING_MAX_CONCURRENT"));
+		assert.equal(await getRuntimeNumber("TOKENIZED_STOCK_CONTRACT_RESTING_MAX_CONCURRENT", 1), 1);
 	} finally {
 		clearRuntimeConfigOverrides([
 			"TOKENIZED_STOCK_CONTRACT_RESTING_MAX_TTL_MINUTES",

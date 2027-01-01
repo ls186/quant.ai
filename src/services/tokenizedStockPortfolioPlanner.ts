@@ -1,7 +1,7 @@
 import { proxyMessages, proxyStopBlock, readProxyStops } from "./equityProxyCooldown";
-import { completeXsec, priceXsec, xsecBatch, matchesXsecBatch, xsecPeerMargin, xsecBalance, xsecEntryBlock, unmatchedXsecOrder, type XsecLeg } from "./xsecExecution";
+import { XSEC_RANKS_PER_SIDE, balancedXsecSize, completeXsec, priceXsec, xsecBatch, matchesXsecBatch, xsecPeerMargin, xsecBalance, xsecEntryBlock, unmatchedXsecOrder, type XsecLeg } from "./xsecExecution";
 import {verifiedEquity} from "./tokenizedStockContractUniverse";
-import {limits as equityLimits,alignedProxy,createEquitySupply,fullSample,publishSupply,tradingWindow,type SupplyReport} from "../marketDiscovery/equitySupply";
+import {alignedProxy,createEquitySupply,fullSample,publishSupply,tradingWindow,type SupplyReport} from "../marketDiscovery/equitySupply";
 import {withConsumer} from "../marketDiscovery/cost";
 import {MAX_EXCHANGE_CLOCK_SKEW_MS} from "../marketDiscovery/quality";
 import { equityUniverse } from "../marketDiscovery/universeService";
@@ -28,6 +28,7 @@ import {
 	type TokenizedStockContractSettings,
 	type UsEquityDecisionMode,
 	getTokenizedStockContractSettings,
+	occupiedEquityContracts,
 	getUsEquitySector,
 	resolveThreeEngineMarginCaps,
 } from "./tokenizedStockContractConfig";
@@ -47,6 +48,7 @@ import {
 	type TokenizedStockContractPosition,
 	type TokenizedStockContractSide,
 	cancelTokenizedStockRestingOrder,
+	canPlannerCancelRestingOrder,
 	executeTokenizedStockContractClose,
 	executeTokenizedStockContractOpen,
 	getTokenizedStockContractState,
@@ -227,6 +229,7 @@ export interface UsEquityRestingOrderReview {
 	strategy: string | null;
 	expiresAt: string;
 	remainingMinutes: number;
+	canCancel?: boolean;
 	executionMode: string;
 	status: string;
 }
@@ -759,21 +762,25 @@ function inferHoldingStrategy(pos: { source?: string; metadata?: Record<string, 
 // Use the same shared caps as final order admission. Count all strategies,
 // including managed/observed positions and orders awaiting reconciliation.
 function xsecCapacity(settings: TokenizedStockContractSettings, sizeMultiplier: number,
-	positions: TokenizedStockContractPosition[], orders: Array<{marginUsdt: number; strategy: string | null}>,
-	targetCount: number, availableCash: number | null) {
-	const maxConcurrentPositions = equityLimits(settings).xsecConcurrent;
+	positions: TokenizedStockContractPosition[], orders: Pick<TokenizedStockRestingOrder, "contract" | "marginUsdt" | "strategy">[],
+	rankedCount: number, availableCash: number | null) {
+	const { maxConcurrentPositions } = settings;
+	const targetCount = balancedXsecSize(maxConcurrentPositions, rankedCount);
 	const caps = resolveThreeEngineMarginCaps({
 		strategy:"xsec_momentum", maxSymbolMarginPct:settings.maxSymbolMarginPct,
 		maxTotalMarginPct:settings.maxTotalMarginPct, sessionSizeMultiplier:sizeMultiplier,
 	});
-	const remainingPositionSlots = Math.max(0, maxConcurrentPositions - positions.length - orders.length);
+	const remainingPositionSlots = Math.max(0, maxConcurrentPositions - occupiedEquityContracts(positions, orders).size);
 	const remainingOrderSlots = settings.restingLimitEnabled
 		? Math.max(0, settings.restingMaxConcurrent - orders.length) : null;
 	const used = [...positions, ...orders].reduce((sum, p) => sum + p.marginUsdt, 0);
 	const remaining = Math.max(0, settings.budgetUsdt * caps.totalMarginPct - used);
 	const cash = settings.executionMode !== "dry_run" && availableCash !== null ? availableCash : remaining;
 	const managed = positions.filter(p => inferHoldingStrategy(p) === "xsec_momentum");
-	const otherCount = positions.length - managed.length + orders.filter(o=>o.strategy !== "xsec_momentum").length;
+	const otherCount = occupiedEquityContracts(
+		positions.filter(p => inferHoldingStrategy(p) !== "xsec_momentum"),
+		orders.filter(o => o.strategy !== "xsec_momentum"),
+	).size;
 	const targetSlots = Math.max(0, maxConcurrentPositions - otherCount);
 	return {
 		maxConcurrentPositions, remainingPositionSlots, remainingOrderSlots,
@@ -785,7 +792,7 @@ function xsecCapacity(settings: TokenizedStockContractSettings, sizeMultiplier: 
 		heldShorts: managed.filter(p=>p.side === "short").length,
 		targetCount,
 		targetShortfall: Math.max(0, targetCount - targetSlots),
-		maxBalancedTargetLegs: Math.min(targetCount, 2 * Math.floor(targetSlots / 2)),
+		maxBalancedTargetLegs: balancedXsecSize(targetSlots, targetCount),
 	};
 }
 
@@ -826,7 +833,7 @@ export async function xsecSettlementTargets(snapshot: UsEquityPortfolioSnapshot)
 		prior.scope !== report.scope || prior.revision !== report.revision ||
 		!prior.window?.closing || prior.window.day !== day || prior.window.close !== close) return [];
 	const targets = last.xsecTargets;
-	return Array.isArray(targets) && targets.length === 6 &&
+	return Array.isArray(targets) && targets.length === XSEC_RANKS_PER_SIDE * 2 &&
 		targets.every(t => t?.symbol && (t.side === "long" || t.side === "short")) ? targets : [];
 }
 
@@ -850,8 +857,8 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 			: createExchangeClientForExecutionMode(settings.executionMode));
 	const universe =
 		options.universe || (await getTokenizedStockContractUniverse({ client }));
-	const state = await getTokenizedStockContractState({ tradesLimit: 20, refreshMarket: false });
 	const activeOrders = await listTokenizedStockRestingOrders({ activeOnly: true }).catch(() => null);
+	const state = await getTokenizedStockContractState({ tradesLimit: 20, refreshMarket: false });
 	const activeRestingRaw = activeOrders ?? [];
 	const excluded: Array<{ symbol: string; reason: string }> = universe.blocked.map((b) => ({
 		symbol: b.symbol,
@@ -929,6 +936,7 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 
 	const availableCashUsdt = optNum(accountInfo?.available);
 	const blocks: string[] = [];
+	if (!activeOrders) blocks.push("resting_orders_unavailable");
 	if(!entryContracts.length)blocks.push("no_eligible_contracts");
 	if (!settings.enabled) blocks.push("module_disabled");
 	if (!sessionRisk.allowNewEntries && !hasCrossProxyStrategy) blocks.push(`session_${session.session}`);
@@ -1026,13 +1034,16 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 			strategy: ro.strategy,
 			expiresAt: ro.expiresAt,
 			remainingMinutes,
+			canCancel: ro.executionMode === settings.executionMode && (ro.executionMode === "dry_run" || ro.environment === env.id) &&
+				canPlannerCancelRestingOrder(ro),
 			executionMode: ro.executionMode,
 			status: ro.status,
 		});
 	}
 
-	const heldContracts = new Set(holdings.map((h) => h.contract));
-	const restingContracts = new Set(restingOrders.map((r) => r.contract));
+	const heldContracts = occupiedEquityContracts(holdings);
+	const restingContracts = occupiedEquityContracts(restingOrders);
+	const occupiedCount = new Set([...heldContracts, ...restingContracts]).size;
 	const openSectorCounts = new Map<string, number>();
 	for (const h of holdings) {
 		const sec = getUsEquitySector(h.symbol);
@@ -1440,7 +1451,7 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 			else if (heldContracts.has(item.contract)) budgetReason = "already_held";
 			else if (restingContracts.has(item.contract)) budgetReason = "already_resting";
 			else if (proxyWaitBlock) budgetReason = proxyWaitBlock;
-			else if (holdings.length + restingOrders.length >= settings.maxConcurrentPositions) budgetReason = "max_concurrent_positions";
+			else if (occupiedCount >= settings.maxConcurrentPositions) budgetReason = "max_concurrent_positions";
 			else if ((openSectorCounts.get(sector.id) || 0) >= settings.maxSectorPositions) budgetReason = "sector_limit_exceeded";
 			else if (ctx?.overallBias === "no_new_position") budgetReason = "context_no_new_position";
 			else if (ctx?.eventRiskLevel === "high") budgetReason = "context_event_risk_high";
@@ -1578,8 +1589,8 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 	let xsec=!hasXSecStrategy?"disabled":!xsecInWindow?"outside_window":authorized&&!complete?"incomplete":!xsecRebalanceDue?"not_due":"insufficient";
 	const rebalanceExits=new Set<string>();
 	if (xsecRebalanceDue && (!authorized||complete)) {
-		const effectiveXsecMaxConcurrent = equityLimits(settings).xsecConcurrent;
-		const topK = Math.min(3, Math.max(1, Math.floor(effectiveXsecMaxConcurrent / 2)));
+		// Keep the L3/S3 ranking, sizing and exit universe independent of entry slots.
+		const topK = XSEC_RANKS_PER_SIDE;
 		const xsecPlan = computeCrossSectionalMomentumPlan({
 			rthDailyBySymbol: rthDailyForXsec,
 			tickBySymbol,
@@ -1685,7 +1696,6 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 						"premarket_macro_bias_blocked",
 						"premarket_stock_htf_blocked",
 						"sector_limit_exceeded",
-						"max_concurrent_positions",
 						"below_min_notional",
 					]);
 					if (!cand.budget.reason || xRelaxableReasons.has(cand.budget.reason)) {
@@ -1693,6 +1703,7 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 						let xHardBlock: string | undefined;
 						if (heldContracts.has(cand.contract)) xHardBlock = "already_held";
 						else if (restingContracts.has(cand.contract)) xHardBlock = "already_resting";
+						else if (!capacity.remainingPositionSlots) xHardBlock = "max_concurrent_positions";
 						else if (cand.context?.overallBias === "no_new_position") {
 							xHardBlock = "context_no_new_position";
 						} else if (cand.context?.eventRiskLevel === "high") {
@@ -2023,6 +2034,7 @@ export function buildUsEquityPortfolioPrompt(snapshot: UsEquityPortfolioSnapshot
 			stopLoss: r.stopLoss,
 			takeProfit: r.takeProfit,
 			remainingMinutes: r.remainingMinutes,
+			canCancel: r.canCancel === true,
 			strategy: r.strategy,
 		})),
 		candidates: shortlist.map((c) => ({
@@ -2094,10 +2106,11 @@ export function buildUsEquityPortfolioPrompt(snapshot: UsEquityPortfolioSnapshot
 硬规则：
 1. 参考基准是美股 SPYUSDT 与 QQQUSDT（COIN 跨市场残差策略参考 BTCUSDT 168h 因果残差）。
 2. 只能从 candidates 中选择 budgetOk=true 的标的，当前核心三引擎为：横截面动量 L3/S3（xsec_momentum，选中领衔标的即授权本轮多空对称组合建仓）、蓝筹恐慌回归（ibs_rsi2_daily）、BTC 跨市场残差（crypto_proxy_zscore）。当 decisionMode="quant_ai" 时，**严禁**对 quantSignal=null 且 recheckTriggered=false 的标的开仓（AI 仅负责对已触发三引擎信号做财报/事件/结构终审、选择执行方式或否决观望）；严禁在远离 sessionVwap 或 ema20（ema20DistPct > 3%）处无信号追涨杀跌。
-${snapshot.xsecCapacity ? "   - 横截面专用规则：xsec_momentum 的总持仓上限、板块豁免及剩余保证金以 xsecCapacity 为准，不能套用 account 的普通并发、板块和保证金上限。已扣除所有策略占用，仍受共享资金与挂单上限限制。仅可选择 budgetOk=true 且有 xsecBatchSymbols 的领衔标的，系统仅执行该批已核算的配对或补腿。targetShortfall 表示持仓槽位缺口，maxBalancedTargetLegs 表示当前可容纳的多空平衡腿数上限，不要求单轮完成全组合。保留风险否决权。\n" : ""}3. 开仓方向 side、止损价、止盈价、杠杆与仓位已由代码按风险预算和板块上限锁定，你只需评估：
+${snapshot.xsecCapacity ? "   - 横截面专用规则：所有策略共用 account.maxConcurrentPositions，持仓与活动开仓挂单按合约去重，每条新腿占一个名额，拟撤单或平仓不能提前释放名额。xsec_momentum 仅豁免板块数量限制，剩余名额和保证金以 xsecCapacity 为准，仍受共享资金与挂单上限限制。仅可选择 budgetOk=true 且有 xsecBatchSymbols 的领衔标的，系统仅执行该批已核算的配对或补腿。targetShortfall 表示持仓槽位缺口，maxBalancedTargetLegs 表示当前可容纳的多空平衡腿数上限，不要求单轮完成全组合。保留风险否决权。\n" : ""}3. 开仓方向 side、止损价、止盈价、杠杆与仓位已由代码按风险预算和板块上限锁定，你只需评估：
    - 立即市价入场（select, execution="market"）
    - 若 account.restingLimitEnabled=true 且候选的 quantSignal 提供了合理的被动盘口价位（suggestedLimitPrice），**优先**使用 select.execution="limit" 挂 Post-Only(GTX) 被动限价单（做多 < ask 且 > stopLoss，做空 > bid 且 < stopLoss，距盘口 ≤ ${snapshot.account.restingMaxDistancePct}%，ttlMinutes 默认 ${snapshot.account.restingMaxTtlMinutes} 分钟），减少 Taker 滑点；对于 xsec_momentum，挂单方式会同步应用到本轮其余多空目标腿
-   - 若 restingOrders 非空且结构已破坏，可在 orderReviews 中输出 { "orderId": "...", "action": "cancel", "reason": "..." } 主动撤单
+   - 持仓和活动开仓挂单按合约去重后共享 maxConcurrentPositions，限价挂单另受 restingMaxConcurrent 限制。已满时不得抢占名额、先减去拟撤单或拟平仓数量，也不得改为市价绕过上限。
+   - 仅当 restingOrders 中 canCancel=true 且原入场依据已失效时，才可在 orderReviews 中输出 { "orderId": "...", "action": "cancel", "reason": "失效依据" }。不得为新信号撤销仍有效的挂单，撤单或成交确认后在新快照中重新判断名额。
    - 仅当出现强制策略退出（mandatoryStrategyExits）或重大财报/停牌等事件风险时才退出已有三引擎波段仓位（exits），避免情绪化提前破坏 10 日动量或 IBS 回归结构。
 4. confidence 必须在 0~1 之间，且开仓/挂单时必须 >= session.minConfidence (${snapshot.sessionRisk.minConfidence})。
 5. 若 blocks 非空或 allowNewEntries=false，严禁输出 select。
@@ -2212,6 +2225,11 @@ export function adjudicateUsEquityPlan(
 			rejectedReasons.push(`unknown_resting_order:${rev.orderId}`);
 			continue;
 		}
+		if (rev.action === "cancel" && (!restingById.get(rev.orderId)?.canCancel || !rev.reason.trim())) {
+			rejectedReasons.push("resting_cancel_not_allowed");
+			continue;
+		}
+		if (validOrderReviews.some(r => r.orderId === rev.orderId)) continue;
 		validOrderReviews.push({
 			orderId: rev.orderId,
 			action: rev.action,
@@ -2258,8 +2276,12 @@ export function adjudicateUsEquityPlan(
 		});
 	}
 
-	const cancelledRestingCount = validOrderReviews.filter((r) => r.action === "cancel").length;
-	const closedHoldingCount = validExits.filter((e) => e.action === "close").length;
+	const hasCancellation = validOrderReviews.some(r => r.action === "cancel");
+	const restingCount = Math.max(snapshot.account.restingCount || 0, snapshot.restingOrders?.length || 0);
+	// A proposed cancellation or exit does not release a contract until it is confirmed.
+	const occupiedCount = occupiedEquityContracts(snapshot.holdings, snapshot.restingOrders || []).size
+		+ Math.max(0, snapshot.account.openCount - snapshot.holdings.length)
+		+ Math.max(0, (snapshot.account.restingCount || 0) - (snapshot.restingOrders?.length || 0));
 
 	let validSelect: UsEquityPlanSelect | undefined;
 	if (data.select) {
@@ -2279,7 +2301,7 @@ export function adjudicateUsEquityPlan(
 			);
 		const enforceOrbGtx =
 			Boolean(snapshot.account.restingLimitEnabled && orbSuggestedIsPassive) &&
-			(snapshot.account.restingCount || 0) - cancelledRestingCount < (snapshot.account.restingMaxConcurrent || 2);
+			restingCount < snapshot.account.restingMaxConcurrent;
 		const xsecMaker = candidate?.quantSignal?.strategy === "xsec_momentum" && snapshot.account.restingLimitEnabled;
 		const wantsLimit = xsecMaker ||
 			(data.select.execution === "limit" || enforceOrbGtx) && !candidate?.quantSignal?.preferMarketExecution;
@@ -2309,10 +2331,7 @@ export function adjudicateUsEquityPlan(
 				`confidence_below_threshold:${data.select.confidence.toFixed(2)}<${snapshot.sessionRisk.minConfidence.toFixed(2)}`,
 			);
 		} else if (
-			snapshot.account.openCount + (snapshot.account.restingCount || 0) - closedHoldingCount - cancelledRestingCount >=
-			(candidate.quantSignal?.strategy === "xsec_momentum"
-				? snapshot.xsecCapacity?.maxConcurrentPositions ?? Math.max(snapshot.account.maxConcurrentPositions, 6)
-				: snapshot.account.maxConcurrentPositions)
+			occupiedCount + (candidate.xsecBatchSymbols?.length || 1) > snapshot.account.maxConcurrentPositions
 		) {
 			rejectedReasons.push("max_concurrent_positions");
 		} else if (wantsLimit) {
@@ -2339,7 +2358,7 @@ export function adjudicateUsEquityPlan(
 					: ((lim - candidate.ask) / candidate.ask) * 100;
 			if (!snapshot.account.restingLimitEnabled) {
 				rejectedReasons.push("resting_limit_disabled");
-			} else if ((snapshot.account.restingCount || 0) - cancelledRestingCount >= (snapshot.account.restingMaxConcurrent || 2)) {
+			} else if (restingCount + (candidate.xsecBatchSymbols?.length || 1) > snapshot.account.restingMaxConcurrent) {
 				rejectedReasons.push("max_concurrent_resting_orders");
 			} else if (
 				!(lim > 0) ||
@@ -2409,7 +2428,7 @@ export function adjudicateUsEquityPlan(
 
 	const finalMode: UsEquityPortfolioPlan["mode"] = validSelect
 		? "enter"
-		: validExits.length > 0 || cancelledRestingCount > 0
+		: validExits.length > 0 || hasCancellation
 			? "manage"
 			: validWaitTarget
 				? "wait"
@@ -2601,15 +2620,20 @@ export async function runUsEquityPortfolioCycle(options: {
 		if(!latest?.enabled||latest.executionMode!==settings.executionMode||JSON.stringify(latest.enabledStrategies)!==JSON.stringify(settings.enabledStrategies))return false;
 		return p?.scope===report.scope&&p.revision===report.revision&&p.equityDiscoveryMode==="authorized";
 	};
-	// Execute resting order cancellations first
+	// A cancellation can race a fill. A stale model decision cannot spend its proceeds.
+	let cancellationChangedBook = false;
 	for (const rev of proposal.plan.orderReviews || []) {
 		if (rev.action !== "cancel") continue;
 		const resting = snapshot.restingOrders.find((r) => r.id === rev.orderId);
-		if (!resting) continue;
+		if (!resting?.canCancel || !resting.orderId) continue;
 		const res = await cancelTokenizedStockRestingOrder(
 			{ id: resting.id, reason: `planner_cancel:${rev.reason || "review"}` },
-			options.client ? { client: options.client as ExecutionClient, nowMs } : { nowMs },
+			{ client: options.client as ExecutionClient | undefined, nowMs, plannerReview: {
+				contract: resting.contract, orderId: resting.orderId, executionMode: snapshot.executionMode,
+			} },
 		);
+		if (!res.success || res.state !== "cancelled" || res.cancelledCount !== 1 || res.settledCount !== 0)
+			cancellationChangedBook = true;
 		actions.push({
 			type: "cancel_limit",
 			symbol: resting.symbol,
@@ -2651,8 +2675,8 @@ export async function runUsEquityPortfolioCycle(options: {
 	}
 
 	// Execute select if approved (market or Post-Only GTX limit)
-	if(proposal.plan.select&&!await validSupply()){
-		proposal.rejectedReasons.push("policy_changed:select");
+	if (proposal.plan.select && (cancellationChangedBook || !await validSupply())) {
+		proposal.rejectedReasons.push(cancellationChangedBook ? "resting_cancel_recheck" : "policy_changed:select");
 		delete proposal.plan.select;
 		proposal.plan.mode=proposal.plan.exits.length?"manage":"hold";
 	}
@@ -2917,15 +2941,16 @@ export async function runUsEquityPortfolioCycle(options: {
 	}
 
 	// A later cycle can confirm resting fills even if no new entry was selected.
-	const canSettle = settings.executionMode !== "dry_run" && settings.enabledStrategies.includes("xsec_momentum") &&
-		(snapshot.xsecTargets?.length || snapshot.holdings.filter(h => h.strategy === "xsec_momentum").length === 6);
+	const targetLegs = balancedXsecSize(settings.maxConcurrentPositions, XSEC_RANKS_PER_SIDE * 2);
+	const canSettle = targetLegs > 0 && settings.executionMode !== "dry_run" && settings.enabledStrategies.includes("xsec_momentum") &&
+		(snapshot.xsecTargets?.length || snapshot.holdings.filter(h => h.strategy === "xsec_momentum").length === targetLegs);
 	const settlementTargets = canSettle ? await xsecSettlementTargets(snapshot).catch(() => []) : [];
 	if (settlementTargets.length) {
 		const pending = await listTokenizedStockRestingOrders({activeOnly: true}).catch(() => null);
 		const current = await getTokenizedStockContractState({tradesLimit: 1, refreshMarket: false}).catch(() => null);
 		const positions = current && xsecFills(current.positions,settings.executionMode,snapshot.environment);
 		if (positions && pending && !pending.some(o => o.strategy === "xsec_momentum") &&
-			completeXsec(settlementTargets, positions) && await validSupply()) {
+			completeXsec(settlementTargets, positions, settings.maxConcurrentPositions) && await validSupply()) {
 			await writeXSecLastRebalanceDay(getUsEquityEasternDayKey(new Date(nowMs)));
 		}
 	}

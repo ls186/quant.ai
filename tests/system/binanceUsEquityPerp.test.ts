@@ -125,6 +125,34 @@ try {
 	assert.equal(isTokenizedStockContractSymbol("BTCUSDT"), false);
 	assert.equal(isTokenizedStockLiveExecutionAllowed(), false, "Live execution env gate defaults closed");
 
+	// Status is contract-scoped, including when exchange IDs overlap between symbols.
+	const { externalEquityEntries } = await import("../../src/services/externalPositionPolicy");
+	const { normalizeExchangeOpenOrders } = await import("../../src/utils/openOrdersFormat");
+	const scopedOrders = normalizeExchangeOpenOrders([
+		{ id:"123", contract:"DOGEUSDT", size:1, price:1 },
+		{ id:"123", contract:"NVDA_USDT", size:1, price:100 },
+		{ id:"123", contract:"ETH_USDT", clientOrderId:"same-client", size:1, price:100 },
+		{ id:"456", contract:"SOL-USDT-SWAP", clientOrderId:"same-client", size:1, price:100 },
+	].map(o => ({ ...o, timestamp: 1700000000000 })), [
+		{ contract:"DOGE_USDT", orderId:"123", source:"llm_resting", stopLoss:0.9 },
+		{ contract:"NVDAUSDT", orderId:"123", source:"us_equity_resting", stopLoss:90 },
+		{ contract:"SOL", clientOrderId:"same-client", source:"quant_maker" },
+	]);
+	assert.deepEqual(scopedOrders.map(o => [o.source, o.stopLoss]), [
+		["llm_resting", 0.9], ["us_equity_resting", 90], ["exchange", undefined], ["quant_maker", undefined],
+	]);
+	const visible = await externalEquityEntries(normalizeExchangeOpenOrders([
+		{ id:"same", contract:"NVDA_USDT", size:1, price:100 },
+		{ id:"another", clientOrderId:"managed", contract:"NVDA_USDT", size:1, price:100 },
+		{ id:"same", contract:"TSLA_USDT", size:-2, price:100, filled:1, positionSide:"SHORT" },
+		{ id:"crypto", contract:"BTC_USDT", size:1, price:100 },
+		{ id:"reduce", contract:"NVDA_USDT", size:-1, price:100, is_reduce_only:true },
+		{ id:"closing", contract:"NVDA_USDT", size:-1, price:100, positionSide:"LONG" },
+		{ id:"sl", contract:"NVDA_USDT", size:-1, price:100, order_type:"stop_market" },
+		{ id:"tp", contract:"NVDA_USDT", size:-1, price:100, order_type:"take_profit" },
+	]), [{ id:"managed", orderId:"same", contract:"NVDA_USDT" }]);
+	assert.deepEqual(visible.map(o => [o.contract,o.side,o.remainingQuantity]), [["TSLA_USDT","short",1]]);
+
 	// 3. Real execution: native stop attachment, known crypto resting order coexistence, and cancel on close
 	const envId = quantEnvironment().id;
 	await db.execute(`
@@ -333,6 +361,13 @@ try {
 	});
 	const book = await readBook(db, execClient, envId, testPolicy, fixedNow);
 	assert.equal(book.blocks.includes("inventory_mismatch"), false, `Crypto readBook must not flag US equity as inventory_mismatch: ${book.blocks}`);
+	assert(!book.blocks.includes("pending_order"));
+	for (const [contract,kind] of [["BTCUSDT","regular"],["ZECUSDT","conditional"]]) {
+		const conflict = await readBook(db, {
+			...execClient, getPendingOrderRisk: async () => [{id:"crypto-rest-999",contract,kind,reduceOnly:false}],
+		},envId,testPolicy,fixedNow);
+		assert(conflict.blocks.includes("pending_order"),"an ID from another contract or order type cannot authorize an entry");
+	}
 	const eqHolding = book.holdings.find((h) => h.symbol === "NVDA");
 	assert.ok(eqHolding, "Crypto readBook must see US equity exposure as read-only holding");
 	assert.equal(eqHolding?.owner, "equity_perp");
@@ -884,6 +919,8 @@ try {
 			confidence: 0.86,
 			ttlMinutes: 60,
 			strategy: "midterm_4h_trend",
+			source: "us_equity_quant_ai:midterm_4h_trend:gtx",
+			llmDecisionId: "fixture-planner",
 			session: classifyTokenizedStockSession(new Date(fixedNow)),
 			market: { price: 195, bid: 194.98, ask: 195.02, depthUsdt: 50_000, referencePrice: 195 },
 		},
@@ -906,6 +943,19 @@ try {
 	});
 	assert.equal(reviewAdj.plan.mode, "manage");
 	assert.equal(reviewAdj.plan.orderReviews?.length, 1);
+	const tracked = dryRestRes.order!;
+	assert.equal(snapWithRest.restingOrders[0].canCancel, true);
+	assert(!tradingService.canPlannerCancelRestingOrder({...tracked,filledQuantity:0.01}));
+	assert(!tradingService.canPlannerCancelRestingOrder({...tracked,metadata:{autoManagePaused:true}}));
+	assert(!tradingService.canPlannerCancelRestingOrder({...tracked,source:"dashboard_manual_reprice"}));
+	assert(!tradingService.canPlannerCancelRestingOrder({...tracked,status:"uncertain"}));
+	const staleCancel = await tradingService.cancelTokenizedStockRestingOrder(
+		{id:tracked.id,reason:"planner_cancel:test"},
+		{client:plannerClient,nowMs:fixedNow,plannerReview:{contract:tracked.contract,orderId:"stale",executionMode:"dry_run"}},
+	);
+	assert.equal(staleCancel.success,false);
+	assert.equal(staleCancel.cancelledCount,0);
+	assert.equal((await tradingService.listTokenizedStockRestingOrders({activeOnly:true}))[0].id,tracked.id);
 
 	// Dry-run price touches limit -> auto-fill into open position
 	const fillSync = await tradingService.syncTokenizedStockRestingOrders({

@@ -1,5 +1,6 @@
 import { US_EQUITY_SECTOR_MAP, getTokenizedStockContractSettings, normalizeTokenizedStockContract } from "./tokenizedStockContractConfig";
 import { BINANCE_US_EQUITY_PRESETS } from "./tokenizedStockContractUniverse";
+import type { NormalizedOpenOrder } from "../utils/openOrdersFormat";
 
 const STATIC_US_EQUITY_BASE_SYMBOLS: Set<string> = (() => {
   const set = new Set<string>(Object.keys(US_EQUITY_SECTOR_MAP).map((s) => s.toUpperCase()));
@@ -109,6 +110,32 @@ export async function isUsEquityExchangeSymbol(
     }
   } catch {}
   return false;
+}
+
+/** Display-only. An untracked entry is never an authorization to trade or cancel. */
+export async function externalEquityEntries(
+  orders: NormalizedOpenOrder[],
+  tracked: ReadonlyArray<{ contract: string; id: string; orderId: string | null }>,
+) {
+  const keys = new Set<string>();
+  for (const row of tracked) {
+    const contract = normalizeTokenizedStockContract(row.contract).contract;
+    if (row.orderId) keys.add(`${contract}:order:${row.orderId}`);
+    keys.add(`${contract}:client:${row.id}`);
+  }
+  const entries: NormalizedOpenOrder[] = [];
+  for (const order of orders) {
+    if (order.reduceOnly || order.orderType !== "limit" || order.stopPrice > 0 ||
+        order.price <= 0 || order.remainingQuantity <= 0 ||
+        (order.side === "long" ? order.orderSide !== "buy" : order.orderSide !== "sell")) continue;
+    const contract = normalizeTokenizedStockContract(order.contract).contract;
+    const key = `${contract}:order:${order.id}`;
+    if (keys.has(key) || keys.has(`${contract}:client:${order.clientOrderId}`) ||
+        !await isUsEquityExchangeSymbol(contract)) continue;
+    keys.add(key);
+    entries.push(order);
+  }
+  return entries;
 }
 
 export function isStaticUsEquitySymbol(symbolOrContract: string): boolean {

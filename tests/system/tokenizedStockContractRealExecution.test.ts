@@ -39,7 +39,7 @@ const client = {
   getOpenConditionalOrders: async () => [],
   getPendingOrderRisk: async () => [],
   getPositions: async () => exchangeQuantity ? [{ contract: "SPAX_USDT", size: exchangeQuantity, positionSide: "LONG", leverage: 2 }] : [],
-  getContractInfo: async () => ({ quantoMultiplier: 1, lotSize: 0.001, orderSizeMin: 0.001, marketOrderSizeMax: 100 }),
+  getContractInfo: async () => ({ quantoMultiplier: 1, lotSize: 0.001, orderSizeMin: 0.001, orderSizeMax: 100, marketOrderSizeMax: 100 }),
   getFuturesTicker: async () => ({ last: 100, indexPrice: 100 }),
   getOrderBook: async () => ({ bids: [[99.99, 1000]], asks: [[100.01, 1000]] }),
   setLeverage: async () => ({ leverage: 2 }),
@@ -69,6 +69,65 @@ const client = {
 };
 
 try {
+  for (const [key, reason] of [
+    ["TOKENIZED_STOCK_CONTRACT_MAX_CONCURRENT_POSITIONS", "max_concurrent_positions"],
+    ["TOKENIZED_STOCK_CONTRACT_RESTING_MAX_CONCURRENT", "max_concurrent_resting_orders"],
+  ]) {
+    // An active entry is discovered and the configured slot limit shrinks while
+    // the adapter is waiting. The preparing row for this very request is not a second slot.
+    let queued = false, sent = false;
+    const blockedLimit = await service.placeTokenizedStockRestingOrder({
+      ...input, limitPrice: 99.95, stopLoss: 95, source: "dashboard_manual_gtx",
+    }, {
+      nowMs: now,
+      client: { ...client, placeOrder: async (request: Request) => {
+        await request.beforeSend!();
+        await db.execute(`INSERT INTO tokenized_stock_resting_orders
+          (id,environment,execution_mode,symbol,contract,side,limit_price,quantity,leverage,margin_usdt,notional_usdt,stop_loss,invalidation_price,runaway_price,ttl_minutes,expires_at,source,status,created_at,updated_at)
+          SELECT 'other-pending',environment,execution_mode,'NVDXUSDT','NVDX_USDT',side,limit_price,quantity,leverage,margin_usdt,notional_usdt,stop_loss,invalidation_price,runaway_price,ttl_minutes,expires_at,'dashboard_manual','uncertain',created_at,updated_at
+          FROM tokenized_stock_resting_orders WHERE status='preparing'`);
+        await request.beforeSend!();
+        await db.execute({ sql: "INSERT INTO system_config(key,value,updated_at) VALUES(?, '1',datetime('now'))", args: ["runtime:" + key] });
+        queued = true;
+        await request.beforeSend!();
+        sent = true;
+        return {id:"should-not-send", status:"new"};
+      } },
+    });
+    assert.equal(queued, true, blockedLimit.message);
+    assert.equal(sent, false, "the queued GTX request must recheck both current limits");
+    assert.equal(blockedLimit.success, false);
+    assert.equal(blockedLimit.reasonCode, reason);
+    assert.deepEqual((await db.execute("SELECT status FROM tokenized_stock_resting_orders ORDER BY status")).rows.map(r=>r.status), ["failed","uncertain"]);
+    await db.execute({sql:"DELETE FROM system_config WHERE key=?", args:["runtime:" + key]});
+    await db.execute("DELETE FROM tokenized_stock_resting_orders");
+  }
+
+  // A manual equity fill may already be on the exchange before the local
+  // reconciliation loop sees it. Both entry paths must wait for reconciliation.
+  let dispatched = false;
+  const staleClient = {
+    ...client,
+    getPositions: async () => ["NVDA_USDT", "TSLA_USDT"].map(contract =>
+      ({contract, size: 1, positionSide: "LONG", leverage: 2})),
+    placeOrder: async (request: Request) => {
+      await request.beforeSend!();
+      dispatched = true;
+      return {id:"unexpected", status:"new"};
+    },
+  };
+  const untracked = await service.placeTokenizedStockRestingOrder({
+    ...input, limitPrice: 99.95, stopLoss: 95, source: "dashboard_manual_gtx",
+  }, { client: staleClient, nowMs: now });
+  assert.equal(dispatched, false);
+  assert.equal(untracked.success, false);
+  assert.equal(untracked.reasonCode, "equity_position_recheck");
+  const untrackedMarket = await service.executeTokenizedStockContractOpen(
+    {...input, idempotencyKey:"external-market"}, {client:staleClient});
+  assert.equal(untrackedMarket.success, false);
+  assert.match(untrackedMarket.message, /交易所美股持仓/);
+  assert.equal(dispatched, false);
+
   // A transport retry must re-read the live limit even inside one simulated millisecond.
   let retried = false;
   const tightened = await service.executeTokenizedStockContractOpen({ ...input, idempotencyKey: "limit-retry" }, {

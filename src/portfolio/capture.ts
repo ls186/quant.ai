@@ -1,5 +1,6 @@
 import { observeInactiveStop, suspendStopBuffer } from "../services/nativeStopRevision";
 import { readCryptoRiskRows } from "../services/cryptoRiskReads";
+import { ManagedRestingOrders } from "../services/pendingOrderRisk";
 import type { Client } from "@libsql/client";
 import type { IExchangeClient } from "../services/exchangeClient";
 import type { LiveAccountRisk } from "../services/accountSafety";
@@ -463,7 +464,7 @@ export async function readBook(
 	)
 		blocks.push("quant_pending");
 	const pending = await readCryptoRiskRows("resting_orders", () => client.getPendingOrderRisk({ entry: true }));
-	const verifiedRestingIds = new Set<string>();
+	const verifiedResting = new ManagedRestingOrders();
 	if (tables.has("llm_resting_orders")) {
 		const restingCols = new Set(
 			(await db.execute("PRAGMA table_info(llm_resting_orders)")).rows.map((r) => String(r.name)),
@@ -495,7 +496,7 @@ export async function readBook(
 				Number(row.stop_loss) > 0 &&
 				Number(row.quantity) > Number(row.filled_quantity || 0);
 			if (!known || (portfolio && (!Array.isArray(pending) ||
-				!pending.some(p => !p.reduceOnly && p.id === row.order_id && p.contract.replace(/_?USDT$/, "") === row.symbol)))) {
+				!pending.some(p => !p.reduceOnly && p.kind === "regular" && p.id === row.order_id && p.contract.replace(/_?USDT$/, "") === row.symbol)))) {
 				hasBlockingResting = true;
 				continue;
 			}
@@ -525,7 +526,7 @@ export async function readBook(
 				0,
 				policy.maxSpreadBps,
 			).risk;
-			verifiedRestingIds.add(String(row.order_id));
+			verifiedResting.add(String(row.order_id), String(row.contract));
 			orders.push({
 				id: portfolio ? String(row.id) : "4h:" + String(row.id),
 				remaining,
@@ -551,7 +552,6 @@ export async function readBook(
 		for (const row of eqRestingRows) {
 			const orderId = typeof row.order_id === "string" ? row.order_id.trim() : "";
 			if (String(row.status) === "open" && orderId) {
-				verifiedRestingIds.add(orderId);
 				const symbol = String(row.symbol || "").replace(/_?USDT$/i, "");
 				const side = row.side === "short" ? "short" : "long";
 				const entry = Number(row.limit_price || 0);
@@ -560,6 +560,7 @@ export async function readBook(
 				if (entry > 0 && remaining > 0) {
 					const notional = remaining * entry;
 					const validStop = side === "short" ? stop > entry : stop > 0 && stop < entry;
+					if (validStop) verifiedResting.add(orderId, String(row.contract));
 					const risk = validStop
 						? exposure(symbol, side, remaining, entry, entry, stop, stop, policy.costBps / 2, 0, policy.maxSpreadBps).risk
 						: notional * 0.03;
@@ -583,7 +584,7 @@ export async function readBook(
 	}
 	if (
 		!Array.isArray(pending) ||
-		pending.some((p) => p.reduceOnly !== true && !verifiedRestingIds.has(p.id))
+		pending.some((p) => p.reduceOnly !== true && !verifiedResting.matches(p))
 	)
 		blocks.push("pending_order");
 	if (

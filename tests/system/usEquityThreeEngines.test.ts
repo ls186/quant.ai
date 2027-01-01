@@ -203,6 +203,15 @@ function run() {
 		assert.equal(unmatchedXsecOrder([{...first, type:"open"},failed]),undefined);
 		assert.equal(unmatchedXsecOrder([{...first,intentId:undefined},failed]),undefined);
 		assert(completeXsec(targets, fills));
+		// The ranking has six names, but a two-contract account settles one full pair.
+		assert(completeXsec(targets, [fills[2], fills[4]], 2));
+		assert(completeXsec(targets, [fills[2], fills[4]], 3));
+		assert(!completeXsec(targets, [fills[0], fills[1]], 2));
+		assert(!completeXsec(targets, [fills[0], fills[3]], 4));
+		assert(!completeXsec(targets, [fills[0], fills[3]], 1));
+		assert(!completeXsec(targets, [half, fills[3]], 2));
+		assert(!completeXsec(targets, [fills[0], {...fills[3],symbol:"UNRANKED"}], 2));
+		assert(!completeXsec(targets, fills, 2));
 		assert(!completeXsec(targets, []));
 		assert(!completeXsec(targets, fills.slice(0, 3)));
 		assert(!completeXsec(targets, fills.slice(0, 5)));

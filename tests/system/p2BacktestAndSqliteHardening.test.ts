@@ -243,8 +243,9 @@ const MIN15_MS = 900_000;
 			low: isLast ? 202 : 212,
 			close: isLast ? 202.5 : 215 - i * 0.2, // 202.5 > T-1 sma200(200), < T sma200(205)
 			volume: 1000,
+			barsCount: isLast ? 12 : 13,
 			firstTs: Date.UTC(2026, 9, 1) + i * 86_400_000,
-			lastTs: Date.UTC(2026, 9, 1) + i * 86_400_000 + 3_600_000,
+			lastTs: Date.UTC(2026, 9, 1) + i * 86_400_000 + (isLast ? 11 : 12) * 1_800_000,
 		};
 	});
 	// 若误用当日 sma200=205 且当日 close=180 会被拒；按 T-1 sma200=200 且 last.close=202.5 > 200 应通过大势过滤
@@ -301,7 +302,7 @@ const MIN15_MS = 900_000;
 	assert.ok((tFund.fundingUsdt ?? 0) > 0, "正向资金费率下做空持仓应收到正向资金费");
 	assert.ok(tFund.netPnlUsdt > tZero.netPnlUsdt, "计入资金费后净盈亏必须反映资金费现金流");
 
-	// 2C. xsec_momentum 默认 maxConcurrentPositions=3 时不应退化为 L1/S1，应支持 L3/S3 最多 6 仓
+	// 2C. L3/S3 ranks six names, but all strategies share the configured contract cap.
 	const xsecSymbols = [
 		"NVDAUSDT", "AMDUSDT", "AVGOUSDT", "MSFTUSDT",
 		"AMZNUSDT", "METAUSDT", "TSLAUSDT", "PLTRUSDT",
@@ -318,12 +319,12 @@ const MIN15_MS = 900_000;
 		});
 		xsecBars.set(sym, arr);
 	});
-	const xsecRes = await runUsEquityBacktest({
+	const replayXsec = (maxConcurrentPositions: number, restingMaxConcurrent?: number) => runUsEquityBacktest({
 		symbols: xsecSymbols,
 		days: 30,
 		budgetUsdt: 1000,
-		maxConcurrentPositions: 3, // 刻意传入默认 3，验证 xsec_momentum 自动提升至 6 并发（L3/S3）
-		executionStyle: "market",
+		maxConcurrentPositions, restingMaxConcurrent,
+		executionStyle: restingMaxConcurrent ? "gtx" : "market",
 		enabledStrategies: ["xsec_momentum"],
 		weekendGuardMode: "allow",
 		disableCache: true,
@@ -335,12 +336,27 @@ const MIN15_MS = 900_000;
 			},
 		},
 	});
-	const xsecLongs = xsecRes.trades.filter((t) => t.strategy === "xsec_momentum" && t.side === "long");
-	const xsecShorts = xsecRes.trades.filter((t) => t.strategy === "xsec_momentum" && t.side === "short");
-	assert.ok(
-		xsecLongs.length >= 3 && xsecShorts.length >= 3,
-		`xsec_momentum 在默认 maxConcurrentPositions=3 下仍应开出 L3/S3（实际 long=${xsecLongs.length}, short=${xsecShorts.length}）`,
-	);
+	const oneResting = await replayXsec(6,1);
+	assert.equal(oneResting.summary.gtxPlaced,0,"a single resting slot must not start a new pair");
+	const twoResting = await replayXsec(6,2);
+	assert(twoResting.summary.gtxPlaced > 0);
+	assert.equal(twoResting.params.restingMaxConcurrent,2);
+	for (const [limit, pairs] of [[2,1],[3,1],[1,0],[6,3]]) {
+		const { trades } = await replayXsec(limit);
+		if (!pairs) {
+			assert.equal(trades.length, 0, "one slot cannot open a fresh pair");
+			continue;
+		}
+		assert(trades.length > 0);
+		const first = trades.map(t => t.entryTime).sort()[0];
+		const batch = trades.filter(t => t.entryTime === first);
+		assert.equal(batch.filter(t => t.side === "long").length, pairs);
+		assert.equal(batch.filter(t => t.side === "short").length, pairs);
+		for (const t of trades) {
+			const open = trades.filter(x => x.entryTime <= t.entryTime && x.exitTime > t.entryTime);
+			assert(new Set(open.map(x=>x.symbol)).size <= limit);
+		}
+	}
 }
 
 // =========================================================================

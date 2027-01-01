@@ -23,10 +23,13 @@ function array(rows: unknown): any[] {
   if (!Array.isArray(rows)) throw new Error("挂单列表格式无效，不能确认风险占用");
   return rows;
 }
-function unique(rows: PendingOrderRisk[]) {
+function unique(rows: PendingOrderRisk[], scopeRegularByContract = false) {
   const ids = new Set<string>();
   for (const r of rows) {
-    const key = `${r.kind}:${r.id}`;
+    // Binance numbers regular orders per contract. Keep strict paging checks for other adapters.
+    const key = scopeRegularByContract && r.kind === "regular"
+      ? JSON.stringify([r.kind, restingContract(r.contract) ?? r.contract, r.id])
+      : `${r.kind}:${r.id}`;
     if (ids.has(key)) throw new Error("挂单分页出现重复编号，不能确认完整性");
     ids.add(key);
   }
@@ -51,7 +54,7 @@ export async function binancePendingOrderRisk(request: (path: string) => Promise
       result.push(record);
     }
   }
-  return unique(result);
+  return unique(result, true);
 }
 
 // OKX algo lists require ordType and have separate cursor namespaces.
@@ -130,17 +133,44 @@ export async function gatePendingOrderRisk(request: (conditional: boolean, param
   return second;
 }
 
+// A regular order ID does not identify a contract or a conditional order.
+// Recognize the three USDT perpetual formats without stripping other product suffixes.
+function restingContract(value: string) {
+  const match = /^([A-Z0-9]+)(?:_?USDT|-USDT-SWAP)$/.exec(value.trim().toUpperCase());
+  return match?.[1];
+}
+
+export class ManagedRestingOrders {
+  private readonly contracts = new Map<string, Set<string>>();
+
+  add(id: string, contract: string) {
+    const base = restingContract(contract);
+    if (!id || !base) return;
+    const known = this.contracts.get(id) ?? new Set<string>();
+    known.add(base);
+    this.contracts.set(id, known);
+  }
+
+  has(id: string) { return this.contracts.has(id); }
+
+  matches(order: PendingOrderRisk) {
+    return order.kind === "regular" &&
+      this.contracts.get(order.id)?.has(restingContract(order.contract) ?? "") === true;
+  }
+}
+
 /** External opening orders have no verified strategy stop budget. Never guess it or cancel them. */
 export async function assertPendingOrdersReduceOnly(
   client: {getPendingOrderRisk?:(options?: { entry?: boolean })=>Promise<PendingOrderRisk[]>},
-  allowedOrderIds?: ReadonlySet<string>,
+  allowedOrders?: ManagedRestingOrders,
 ):Promise<PendingOrderEvidence>{
   if(!client.getPendingOrderRisk)throw new Error("交易所缺少完整挂单风险核验，暂停量化开仓");
-  const rows=unique(array(await client.getPendingOrderRisk({ entry: true })));
+  const rows=unique(array(await client.getPendingOrderRisk({ entry: true })), true);
   for(const r of rows){
     order(r.id,r.contract,r.kind,r.reduceOnly);
-    if(r.reduceOnly!==true && !allowedOrderIds?.has(r.id))throw new Error(`未成交委托 ${r.contract} ${r.kind}:${r.id} 不能确认为只减仓，暂停量化开仓`);
+    if(r.reduceOnly!==true && !allowedOrders?.matches(r))throw new Error(`未成交委托 ${r.contract} ${r.kind}:${r.id} 不能确认为只减仓，暂停量化开仓`);
   }
-  const sorted=rows.slice().sort((a,b)=>`${a.kind}:${a.id}`.localeCompare(`${b.kind}:${b.id}`));
+  const sorted = rows.slice().sort((a,b) =>
+    `${a.kind}:${a.id}`.localeCompare(`${b.kind}:${b.id}`) || a.contract.localeCompare(b.contract));
   return {checkedAt:Date.now(),count:rows.length,fingerprint:createHash("sha256").update(JSON.stringify(sorted)).digest("hex")};
 }

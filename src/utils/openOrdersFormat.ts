@@ -1,4 +1,5 @@
 import { decodeGateClientOrderId } from "../services/gateSignedJson";
+import { exchangeOrderSymbol } from "./exchangeIdentifier";
 
 export interface NormalizedOpenOrder {
   id: string;
@@ -29,6 +30,7 @@ export interface NormalizedOpenOrder {
 }
 
 export interface OpenOrderIntentMeta {
+  contract: string;
   clientOrderId?: string;
   orderId?: string;
   restingOrderId?: string;
@@ -69,8 +71,10 @@ export function normalizeExchangeOpenOrders(
   const intentByClientId = new Map<string, OpenOrderIntentMeta>();
   const intentByOrderId = new Map<string, OpenOrderIntentMeta>();
   for (const intent of intents) {
-    if (intent.clientOrderId) intentByClientId.set(String(intent.clientOrderId), intent);
-    if (intent.orderId) intentByOrderId.set(String(intent.orderId), intent);
+    const symbol = exchangeOrderSymbol(intent.contract || "");
+    if (!symbol) continue;
+    if (intent.clientOrderId) intentByClientId.set(`${symbol}:${intent.clientOrderId}`, intent);
+    if (intent.orderId) intentByOrderId.set(`${symbol}:${intent.orderId}`, intent);
   }
 
   const normalized: NormalizedOpenOrder[] = [];
@@ -79,7 +83,7 @@ export function normalizeExchangeOpenOrders(
     const id = String(o.id ?? o.orderId ?? o.ordId ?? "").trim();
     const contract = String(o.contract ?? o.symbol ?? "").trim();
     if (!id || !contract) continue;
-    const symbol = contract.replace(/[_-]?USDT(-SWAP)?$/i, "").toUpperCase();
+    const symbol = exchangeOrderSymbol(contract);
     const signedSize = toNumber(o.size ?? o.amount ?? o.origQty ?? 0);
     const quantity = Math.abs(signedSize);
     if (!(quantity > 0)) continue;
@@ -125,7 +129,8 @@ export function normalizeExchangeOpenOrders(
     const clientOrderId = o.clientOrderId !== undefined && o.clientOrderId !== null && String(o.clientOrderId).trim() !== ""
       ? String(o.clientOrderId).trim()
       : decodeGateClientOrderId(o.text) || String(o.text ?? "").trim();
-    const matchedIntent = (clientOrderId ? intentByClientId.get(clientOrderId) : undefined) ?? intentByOrderId.get(id);
+    const matchedIntent = (clientOrderId ? intentByClientId.get(`${symbol}:${clientOrderId}`) : undefined)
+      ?? intentByOrderId.get(`${symbol}:${id}`);
     const tif = String(o.tif ?? o.timeInForce ?? matchedIntent?.tif ?? "").trim().toUpperCase();
     const status: "open" | "partially_filled" = filledQuantity > 1e-10 ? "partially_filled" : "open";
     const source: NormalizedOpenOrder["source"] =

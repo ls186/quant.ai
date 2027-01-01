@@ -1,12 +1,11 @@
 import { insideXsecProtection, priceXsec, type XsecBounds } from "./xsecExecution";
 import { closingOrderDeadline } from "../marketDiscovery/equitySupply";
-import { assertDispatchOpen, finalAuthorization } from "./dispatchSafety";
+import { assertDispatchOpen, finalAuthorization, type LocalCheck } from "./dispatchSafety";
 import { assertConditionalRiskClear } from "./conditionalRisk";
 import { checkEquityEntry, type EquityEntryWindow } from "./equityEntryFreshness";
 import {linkManualReceipt} from "../api/manualReceipts";
 import { isProxyEntry, proxyMessages, proxyStopBlock, readProxyStops } from "./equityProxyCooldown";
 import {US_EQUITY_CRYPTO_PROXY_BASES,US_EQUITY_IBS_CORE_BASES} from "./usEquityThreeEngines";
-import {limits as equityLimits} from "../marketDiscovery/equitySupply";
 import { assertEntryAuthorized, entryRestriction, revocationReason, verifyEntryReceipt } from "./instrumentEntryGuard";
 import { randomBytes, randomUUID } from "node:crypto";
 import { createClient } from "../database/runtimeClient";
@@ -30,7 +29,7 @@ import { acquireAdmission, type Admission } from "../portfolio/admission";
 import { OrderNotSubmittedError } from "./orderSubmissionError";
 import { ProtectiveStopAlreadyExistsError, ProtectiveStopPositionMissingError, ProtectiveStopTriggerCrossedError } from "./protectiveStopConflict";
 import type { ExecutionFill, ExecutionFillRange } from "./executionFills";
-import { assertPendingOrdersReduceOnly, type PendingOrderRisk } from "./pendingOrderRisk";
+import { assertPendingOrdersReduceOnly, ManagedRestingOrders, type PendingOrderRisk } from "./pendingOrderRisk";
 import { protectiveStopMatches, type ProtectiveStopDetails } from "./protectiveStopDetails";
 import { syncNativeTakeProfitForContract } from "./nativeTakeProfit";
 import { isExternalObserveOnlyPosition, isUsEquityExchangeSymbol } from "./externalPositionPolicy";
@@ -44,8 +43,12 @@ import {
 	getTokenizedStockContractSettings,
 	getUsEquitySector,
 	isTokenizedStockLiveExecutionAllowed,
+	isTokenizedStockContractSymbol,
 	isUsEquityThreeEngineStrategy,
 	normalizeTokenizedStockContract,
+	occupiedEquityContracts,
+	DEFAULT_MAX_CONCURRENT_POSITIONS,
+	DEFAULT_RESTING_MAX_CONCURRENT,
 	resolveThreeEngineMarginCaps,
 } from "./tokenizedStockContractConfig";
 import {
@@ -284,6 +287,14 @@ export interface TokenizedStockRestingOrder {
 	createdAt: string;
 	updatedAt: string;
 	metadata?: Record<string, unknown>;
+}
+
+// Manual, repriced, paused and partially executed orders are never AI cancellation targets.
+export function canPlannerCancelRestingOrder(order: TokenizedStockRestingOrder) {
+	return order.status === "open" && !!order.orderId && !!order.llmDecisionId && order.filledQuantity === 0 &&
+		!order.metadata?.autoManagePaused && !order.metadata?.manualProtection &&
+		(order.source === "us_equity_portfolio_planner:gtx" ||
+			(!!order.strategy && order.source === `us_equity_quant_ai:${order.strategy}:gtx`));
 }
 
 export interface TokenizedStockRestingOrderInput {
@@ -1030,10 +1041,9 @@ export async function evaluateTokenizedStockContractRisk(input: {
 	const normalized = normalizeTokenizedStockContract(input.symbol);
 	const session = input.session || classifyTokenizedStockSession(new Date(Date.now()));
 	const sessionRisk = getSessionRiskProfile(session);
-	const [positions, activeRestingRaw] = await Promise.all([
-		getOpenPositions(),
-		getActiveRestingOrdersInternal(),
-	]);
+	// Read orders first so a fill between reads cannot free a slot.
+	const activeRestingRaw = await getActiveRestingOrdersInternal();
+	const positions = await getOpenPositions();
 	const activeResting = activeRestingRaw.filter((o) => o.id !== input.ignoreRestingOrderId);
 	const symbolMarginUsdt =
 		positions
@@ -1088,10 +1098,10 @@ export async function evaluateTokenizedStockContractRisk(input: {
 	}
 	if(isUsEquityThreeEngineStrategy(strategy)&&!isXsecStrategy&&!isIbsStrategy&&!isCryptoProxyStrategy)
 		addReason(reasons,"outside_strategy_scope","策略未启用或合约不在策略范围内","block");
-	const distinctOpenContracts = new Set([
-		...positions.map((position) => position.contract),
-		...activeResting.map((order) => order.contract),
-	]);
+	const distinctOpenContracts = occupiedEquityContracts(positions, activeResting);
+	if (activeResting.some(order => order.contract === normalized.contract)) {
+		addReason(reasons, "duplicate_symbol_resting_order", "同一美股合约已有活动开仓挂单，须先确认撤单或成交", "block");
+	}
 	const oppositeOpenPos = positions.find(
 		(position) => position.contract === normalized.contract && position.side !== input.side,
 	);
@@ -1103,16 +1113,14 @@ export async function evaluateTokenizedStockContractRisk(input: {
 			"block",
 		);
 	}
-	const limits=equityLimits(settings);
-	const effectiveMaxConcurrent=isXsecStrategy?limits.xsecConcurrent:limits.concurrent;
 	if (
 		!distinctOpenContracts.has(normalized.contract) &&
-		distinctOpenContracts.size >= effectiveMaxConcurrent
+		distinctOpenContracts.size >= settings.maxConcurrentPositions
 	) {
 		addReason(
 			reasons,
 			"max_concurrent_positions",
-			`美股永续同时持仓与活动挂单数已达上限 ${effectiveMaxConcurrent}`,
+			`美股永续同时持仓与活动挂单数已达上限 ${settings.maxConcurrentPositions}`,
 			"block",
 		);
 	}
@@ -1544,10 +1552,24 @@ function recordedRealMode(position: TokenizedStockContractPosition) {
   return mode === "testnet" || mode === "live" ? mode : undefined;
 }
 
-async function verifyTokenizedExchangePosition(client: ExecutionClient, contract: string, environment: QuantEnvironment, leverage?: number) {
+const equityRecheckMessage = "交易所美股持仓与本地账本尚未同步，暂停开仓";
+
+async function verifyTokenizedExchangePosition(client: ExecutionClient, contract: string, environment: QuantEnvironment, leverage?: number, entry = false) {
   const snapshot = await client.getPositions?.(2, { forceRefresh: true });
   validateExchangePositions(snapshot);
   const rows = await getOpenPositions();
+  // A fill on another contract may precede the user stream or ledger. Never let
+  // that gap create an extra slot, and never block exits on this entry-only check.
+  if (entry) {
+    const known = occupiedEquityContracts(rows.filter(row => row.metadata?.executionEnvironment === environment.id));
+    for (const row of snapshot) {
+      if (Number(row.size) === 0) continue;
+      const other = normalizeTokenizedStockContract(String(row.contract ?? row.symbol ?? row.instId)).contract;
+      if (other !== contract && !known.has(other) &&
+          (isTokenizedStockContractSymbol(other) || await isUsEquityExchangeSymbol(other)))
+        throw new OrderNotSubmittedError(equityRecheckMessage);
+    }
+  }
   const local = rows.filter(position => position.contract === contract && position.metadata?.executionMode !== "dry_run");
   if (local.some(row => row.metadata?.executionEnvironment !== environment.id))
     throw new Error("美股代币合约已有其他账户或旧版未核对持仓，禁止覆盖归属");
@@ -1574,6 +1596,37 @@ async function assertTokenizedAccountSafety(client: ExecutionClient, margin: num
   }, margin + peerMarginUsdt);
 }
 
+// Check the latest saved limits and both ledgers in the same local transaction.
+// Only this dispatch's preparing row is exempt. A cancellation request releases nothing.
+function checkEquityCapacity(contract: string, preparingId?: string, peerMarginUsdt = 0): LocalCheck {
+  return async reader => {
+    const readLimit = async (key: string, fallback: number, maximum: number) => {
+      const value = Number(await getRuntimeStringUncached(key, String(fallback), reader));
+      if (!Number.isInteger(value) || value < 1 || value > maximum)
+        throw new OrderNotSubmittedError("美股并发上限无效，禁止新增风险");
+      return value;
+    };
+    const limit = await readLimit("TOKENIZED_STOCK_CONTRACT_MAX_CONCURRENT_POSITIONS", DEFAULT_MAX_CONCURRENT_POSITIONS, 10);
+    const { rows } = await reader.execute({
+      sql: `SELECT contract, 0 AS resting FROM tokenized_stock_contract_positions WHERE status='OPEN'
+            UNION ALL
+            SELECT contract, 1 AS resting FROM tokenized_stock_resting_orders
+            WHERE status IN ('preparing','uncertain','open') AND (id IS NOT ? OR status<>'preparing')`,
+      args: [preparingId ?? null],
+    });
+    const resting = rows.filter(row => Number(row.resting) === 1);
+    if (resting.some(row => normalizeTokenizedStockContract(String(row.contract)).contract === contract))
+      throw new OrderNotSubmittedError("duplicate_symbol_resting_order");
+    const occupied = occupiedEquityContracts(rows.map(row => ({ contract: String(row.contract) })));
+    const needed = peerMarginUsdt > 0 ? 2 : 1;
+    if (!occupied.has(contract) && occupied.size + needed > limit) throw new OrderNotSubmittedError("max_concurrent_positions");
+    if (preparingId) {
+      const maxOrders = await readLimit("TOKENIZED_STOCK_CONTRACT_RESTING_MAX_CONCURRENT", DEFAULT_RESTING_MAX_CONCURRENT, 8);
+      if (resting.length + needed > maxOrders) throw new OrderNotSubmittedError("max_concurrent_resting_orders");
+    }
+  };
+}
+
 async function assertTokenizedExecutionMode(environment: QuantEnvironment) {
   const settings = await getTokenizedStockContractSettings();
   if (
@@ -1584,35 +1637,23 @@ async function assertTokenizedExecutionMode(environment: QuantEnvironment) {
     throw new Error("美股代币下单期间执行配置发生变化");
 }
 
-async function readKnownCryptoRestingOrderIds(environmentId: string): Promise<Set<string>> {
-  const ids = new Set<string>();
-  try {
-    const hasTable = (await dbClient.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='llm_resting_orders' LIMIT 1")).rows.length > 0;
-    if (hasTable) {
-      const rows = (await dbClient.execute({
-        sql: "SELECT order_id FROM llm_resting_orders WHERE environment=? AND status='open' AND order_id IS NOT NULL AND order_id<>''",
-        args: [environmentId],
-      })).rows;
-      for (const row of rows) {
-        const id = String(row.order_id || "").trim();
-        if (id) ids.add(id);
-      }
-    }
-  } catch {}
-  try {
-    const hasEquityTable = (await dbClient.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tokenized_stock_resting_orders' LIMIT 1")).rows.length > 0;
-    if (hasEquityTable) {
-      const rows = (await dbClient.execute({
-        sql: "SELECT order_id FROM tokenized_stock_resting_orders WHERE environment=? AND execution_mode<>'dry_run' AND status='open' AND order_id IS NOT NULL AND order_id<>''",
-        args: [environmentId],
-      })).rows;
-      for (const row of rows) {
-        const id = String(row.order_id || "").trim();
-        if (id) ids.add(id);
-      }
-    }
-  } catch {}
-  return ids;
+// Both channels may have resting entries. Only verified open orders on other
+// contracts in the bound account can coexist with this entry.
+async function readManagedRestingOrders(environmentId: string, target: string) {
+  const orders = new ManagedRestingOrders();
+  const hasCrypto = (await dbClient.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='llm_resting_orders'")).rows.length > 0;
+  const active = "environment=? AND status='open' AND stop_loss>0 AND order_id IS NOT NULL AND order_id<>''";
+  const { rows } = await dbClient.execute({
+    sql: `SELECT order_id, contract FROM tokenized_stock_resting_orders WHERE ${active} AND execution_mode<>'dry_run'
+          ${hasCrypto ? "UNION ALL SELECT order_id, contract FROM llm_resting_orders WHERE " + active : ""}`,
+    args: hasCrypto ? [environmentId, environmentId] : [environmentId],
+  });
+  for (const row of rows) {
+    const contract = String(row.contract);
+    if (normalizeTokenizedStockContract(contract).contract !== target)
+      orders.add(String(row.order_id).trim(), contract);
+  }
+  return orders;
 }
 
 type StopSubmission = { clientId: string; price: number; id?: string };
@@ -1864,7 +1905,7 @@ export async function executeTokenizedStockContractOpen(
       options.entryWindow.onChecked?.(Date.now() - options.entryWindow.asOf, "equity_price_changed");
       throw new OrderNotSubmittedError("equity_price_changed");
     }
-    const hasPosition = await verifyTokenizedExchangePosition(client, normalized.contract, environment, input.leverage);
+    const hasPosition = await verifyTokenizedExchangePosition(client, normalized.contract, environment, input.leverage, true);
     await assertTokenizedAccountSafety(client, input.marginUsdt, options.peerMarginUsdt);
     await assertConditionalRiskClear(dbClient, client);
     if (!hasPosition) {
@@ -1978,9 +2019,9 @@ export async function executeTokenizedStockContractOpen(
           return evaluateTokenizedStockContractRisk({ ...attemptTrusted, session });
         }, dbClient);
         if (!finalRisk.allowed) throw new Error("美股代币下单期间风险参数或时段发生变化");
-        const allowedCryptoRestingIds = await readKnownCryptoRestingOrderIds(environment.id);
-        await assertPendingOrdersReduceOnly(client, allowedCryptoRestingIds);
-        await verifyTokenizedExchangePosition(client, normalized.contract, environment, input.leverage);
+        const managed = await readManagedRestingOrders(environment.id, normalized.contract);
+        await assertPendingOrdersReduceOnly(client, managed);
+        await verifyTokenizedExchangePosition(client, normalized.contract, environment, input.leverage, true);
         const verifyTerminals = await assertConditionalRiskClear(dbClient, client);
         await assertDispatchOpen(dbClient, environment.id, admission!);
         await assertTokenizedAccountSafety(client, input.marginUsdt, options.peerMarginUsdt);
@@ -1988,7 +2029,9 @@ export async function executeTokenizedStockContractOpen(
         await assertTokenizedAccountPermission();
         assertQuantEnvironment(environment.network, environment.id);
         await assertEntryAuthorized(normalized.symbol, mode, dbClient);
-        await finalAuthorization(dbClient, environment.id, normalized.symbol, verifyTerminals, admission!, { stockMode: mode })();
+        await finalAuthorization(dbClient, environment.id, normalized.symbol, verifyTerminals, admission!, {
+          stockMode: mode, stockCapacity: checkEquityCapacity(normalized.contract, undefined, options.peerMarginUsdt),
+        })();
         checkWindow(attemptMarkStartedAt, attemptTrusted.market);
         if (Date.now() - attemptMarkStartedAt >= 15_000) throw new Error("美股代币下单行情已过期");
       });
@@ -3951,13 +3994,14 @@ export async function placeTokenizedStockRestingOrder(
 			if (typeof client.getFuturesAccount === "function") {
 				await assertAccountRiskIncreaseAllowed(dbClient, () => client.getFuturesAccount!());
 			}
-			const envId = quantEnvironment().id;
-			const allowedRestingIds = await readKnownCryptoRestingOrderIds(envId);
-			for (const ao of activeOrders) {
-				if (ao.orderId) allowedRestingIds.add(String(ao.orderId));
-				if (ao.id) allowedRestingIds.add(String(ao.id));
+			const environment = assertQuantEnvironment(execMode);
+			const managed = await readManagedRestingOrders(environment.id, normalized.contract);
+			await assertPendingOrdersReduceOnly(client, managed);
+			try {
+				await verifyTokenizedExchangePosition(client, normalized.contract, environment, leverage, true);
+			} catch (error) {
+				return { success: false, state: "rejected", reasonCode: "equity_position_recheck", message: message(error) };
 			}
-			await assertPendingOrdersReduceOnly(client as any, allowedRestingIds);
 			await assertConditionalRiskClear(dbClient, client);
 		}
 
@@ -4132,7 +4176,9 @@ export async function placeTokenizedStockRestingOrder(
 				const block = proxyStopBlock(stops, normalized.symbol, side);
 				if (block) throw new OrderNotSubmittedError(block);
 			}
-			await finalAuthorization(dbClient, envObj.id, normalized.symbol, verifyTerminals, admission!, { stockMode: execMode })();
+			await finalAuthorization(dbClient, envObj.id, normalized.symbol, verifyTerminals, admission!, {
+				stockMode: execMode, stockCapacity: checkEquityCapacity(normalized.contract, clientOrderId, options.peerMarginUsdt),
+			})();
 			checkWindow();
 		};
 		try {
@@ -4221,6 +4267,12 @@ export async function placeTokenizedStockRestingOrder(
 					message: `挂单价 ${alignedLimit} 将立即吃单被币安 Post-Only(-5022) 拒绝，未成交；保持观望不追单。`,
 				};
 			}
+			if (error instanceof OrderNotSubmittedError && rawMsg === "max_concurrent_resting_orders")
+				return { success: false, state: "rejected", reasonCode: rawMsg, message: "美股永续活动开仓挂单已达挂单上限" };
+			if (error instanceof OrderNotSubmittedError && rawMsg === "duplicate_symbol_resting_order")
+				return { success: false, state: "rejected", reasonCode: rawMsg, message: "同一美股合约已有活动开仓挂单，须先确认撤单或成交" };
+			if (error instanceof OrderNotSubmittedError && rawMsg === "max_concurrent_positions")
+				return { success: false, state: "rejected", reasonCode: rawMsg, message: "美股永续持仓与活动开仓挂单已达合约数上限" };
 			if (error instanceof OrderNotSubmittedError && /^(equity|conditional)_[a-z_]+$/.test(rawMsg))
 				return { success: false, reasonCode: rawMsg, message: rawMsg };
 			if (/code -4411|TradFi-Perps agreement/i.test(rawMsg)) {
@@ -4245,7 +4297,7 @@ export async function placeTokenizedStockRestingOrder(
 
 export async function cancelTokenizedStockRestingOrder(
 	params: { id?: string; orderId?: string; symbol?: string; reason?: string },
-	options: { client?: ExecutionClient; nowMs?: number } = {},
+	options: { client?: ExecutionClient; nowMs?: number; plannerReview?: { contract: string; orderId: string; executionMode: string } } = {},
 ): Promise<{ success: boolean; state?:string; cancelledCount: number; settledCount: number; message: string }> {
 	await ensureStorage();
 	const nowMs = options.nowMs ?? Date.now();
@@ -4266,7 +4318,8 @@ export async function cancelTokenizedStockRestingOrder(
 				).rows
 			: [];
 	const targets = (rows as unknown as Record<string, unknown>[]).map(toRestingOrder);
-	if (!targets.length) {
+	const review = options.plannerReview;
+	if (!targets.length || (key && targets.length !== 1)) {
         return { success:false,state:"reconciling",cancelledCount:0,settledCount:0,message:"未找到活动委托，请核对成交记录" };
 	}
 
@@ -4279,6 +4332,8 @@ export async function cancelTokenizedStockRestingOrder(
 		try {
 			const order = await readActiveRestingOrder(target.id);
 			if (!order || order.status !== "open" || order.contract !== target.contract ||
+				(review && (order.id !== params.id || order.orderId !== review.orderId || order.contract !== review.contract ||
+					order.executionMode !== review.executionMode || !canPlannerCancelRestingOrder(order))) ||
 				(order.executionMode !== "dry_run" && order.environment !== quantEnvironment().id)) {
 				pending++;
 				continue;
@@ -5059,7 +5114,9 @@ export async function executeTokenizedStockPositionAdd(
 						await assertTokenizedExecutionMode(environment);
 						await assertTokenizedAccountPermission();
 						await assertEntryAuthorized(position.symbol, executionMode, dbClient);
-						await finalAuthorization(dbClient, environment.id, position.symbol, verifyTerminals, admission!, { stockMode: executionMode })();
+						await finalAuthorization(dbClient, environment.id, position.symbol, verifyTerminals, admission!, {
+							stockMode: executionMode, stockCapacity: checkEquityCapacity(position.contract),
+						})();
 						assertQuantEnvironment(executionMode, environment.id);
 					});
 					const status = await recoverTokenizedOrder(intent, client);
@@ -5291,7 +5348,9 @@ export async function modifyTokenizedStockRestingOrder(
 ) {
 	await ensureStorage();
 	const active = await listTokenizedStockRestingOrders({ activeOnly: true, limit: 50 });
-	const order = active.find((o) => o.id === params.id || o.orderId === params.id);
+	const matches = active.filter((o) => o.id === params.id || o.orderId === params.id);
+	if (matches.length > 1) return { success: false, state: "reconciling", message: "活动委托待核验" };
+	const order = matches[0];
 	if (!order) return { success: false, message: "未找到可修改的美股活动挂单" };
 
 	const nowMs = Date.now();

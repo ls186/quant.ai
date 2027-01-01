@@ -1,6 +1,9 @@
 import { alignOrderPrice } from "../utils/orderUtils";
 import type { CrossSectionalTarget } from "./usEquityThreeEngines";
 
+// Ranking depth is independent of configurable entry capacity.
+export const XSEC_RANKS_PER_SIDE = 3;
+
 export type XsecLeg = Pick<CrossSectionalTarget, "symbol" | "side">;
 export type XsecBounds = { signalRefPrice: number; stopLoss: number; takeProfit: number };
 type Quote = { bid: number; ask: number; price: number };
@@ -42,11 +45,17 @@ function fullLeg(p: XsecFill) {
 		Math.abs(p.quantity - p.requested) <= 1e-8;
 }
 
-export function completeXsec(targets: XsecLeg[], positions: XsecFill[]) {
+export function balancedXsecSize(limit: number, ranked: number) {
+	return Math.max(0, 2 * Math.floor(Math.min(limit, ranked) / 2));
+}
+
+export function completeXsec(targets: XsecLeg[], positions: XsecFill[], limit = targets.length) {
 	const longs = targets.filter(t => t.side === "long").length;
-	if (!longs || longs * 2 !== targets.length || positions.length !== targets.length ||
-		new Set(targets.map(t => t.symbol)).size !== targets.length) return false;
-	return targets.every(t => positions.some(p => p.symbol === t.symbol && p.side === t.side && fullLeg(p)));
+	if (!longs || longs * 2 !== targets.length || !positions.length ||
+		positions.length !== balancedXsecSize(limit, targets.length) || xsecBalance(positions) !== 0 ||
+		new Set(targets.map(t => t.symbol)).size !== targets.length ||
+		new Set(positions.map(p => p.symbol)).size !== positions.length) return false;
+	return positions.every(p => fullLeg(p) && targets.some(t => p.symbol === t.symbol && p.side === t.side));
 }
 
 const sign = (p: XsecLeg) => p.side === "long" ? 1 : -1;

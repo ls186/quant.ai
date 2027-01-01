@@ -70,7 +70,7 @@ import { assertValidationStopCanTrigger, validationConfig } from "../../quant/te
 import { tradeExitContext, matchesPositionExitBasis, matchesExitQuantity, VALIDATION_PROFIT_EXIT_REASON } from "../../quant/exitContext";
 import { syncQuantFunding } from "../../quant/fundingLedger";
 import { allocateQuantLiveRisk } from "../../quant/portfolio";
-import { assertPendingOrdersReduceOnly } from "../../services/pendingOrderRisk";
+import { assertPendingOrdersReduceOnly, ManagedRestingOrders } from "../../services/pendingOrderRisk";
 import { evaluateCurrentEventRisk } from "../../services/eventRiskOverlay";
 /**
  * quant.ai - AI 加密货币自动交易系统
@@ -1916,8 +1916,8 @@ async function checkExecutionMarketGate(params: {
 export async function loadAllowedIsolatedRestingOrderIds(
   targetSymbol: string,
   db: typeof dbClient = dbClient,
-): Promise<Set<string>> {
-  const allowedOrderIds = new Set<string>();
+): Promise<ManagedRestingOrders> {
+  const allowedOrderIds = new ManagedRestingOrders();
   const envId = quantEnvironment().id;
   const normalizedTarget = normalizeSymbol(targetSymbol);
   const hasResting = (await db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='llm_resting_orders'")).rows.length > 0;
@@ -1931,26 +1931,26 @@ export async function loadAllowedIsolatedRestingOrderIds(
         ? "CASE WHEN COALESCE(intent_note,'') LIKE '%midterm_4h%' THEN 'midterm_4h_trend' ELSE '' END"
         : "''";
     const resting4h = await db.execute({
-      sql: `SELECT order_id, symbol FROM llm_resting_orders WHERE environment=? AND status='open' AND ${ownerExpr}='midterm_4h_trend' AND stop_loss>0 AND order_id IS NOT NULL`,
+      sql: `SELECT order_id, symbol, contract FROM llm_resting_orders WHERE environment=? AND status='open' AND ${ownerExpr}='midterm_4h_trend' AND stop_loss>0 AND order_id IS NOT NULL`,
       args: [envId],
     });
     for (const r of resting4h.rows) {
       const orderId = String(r.order_id ?? "").trim();
       if (orderId && normalizeSymbol(String(r.symbol)) !== normalizedTarget) {
-        allowedOrderIds.add(orderId);
+        allowedOrderIds.add(orderId, String(r.contract));
       }
     }
   }
   const hasStockResting = (await db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tokenized_stock_resting_orders'")).rows.length > 0;
   if (hasStockResting) {
     const stockResting = await db.execute({
-      sql: "SELECT order_id, symbol FROM tokenized_stock_resting_orders WHERE environment=? AND execution_mode<>'dry_run' AND status='open' AND stop_loss>0 AND order_id IS NOT NULL AND order_id<>''",
+      sql: "SELECT order_id, symbol, contract FROM tokenized_stock_resting_orders WHERE environment=? AND execution_mode<>'dry_run' AND status='open' AND stop_loss>0 AND order_id IS NOT NULL AND order_id<>''",
       args: [envId],
     });
     for (const r of stockResting.rows) {
       const orderId = String(r.order_id ?? "").trim();
       if (orderId && normalizeSymbol(String(r.symbol)) !== normalizedTarget) {
-        allowedOrderIds.add(orderId);
+        allowedOrderIds.add(orderId, String(r.contract));
       }
     }
   }

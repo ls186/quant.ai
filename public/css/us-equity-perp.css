@@ -194,6 +194,12 @@
   text-overflow: ellipsis;
 }
 
+#equity-kpi-positions-sub,
+#equity-kpi-positions-risk {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .equity-benchmark-strip {
   display: flex;
   flex-wrap: wrap;

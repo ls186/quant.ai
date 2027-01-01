@@ -367,7 +367,7 @@ async function main() {
 
   // Cross-channel resting order isolation for Multi-Quant pending-order recheck (pre-check & submission recheck)
   const { loadAllowedIsolatedRestingOrderIds } = await import("../../src/tools/trading/tradeExecution");
-  const { assertPendingOrdersReduceOnly } = await import("../../src/services/pendingOrderRisk");
+  const { assertPendingOrdersReduceOnly, binancePendingOrderRisk, ManagedRestingOrders } = await import("../../src/services/pendingOrderRisk");
   await db.execute(`CREATE TABLE IF NOT EXISTS llm_resting_orders (
     id TEXT PRIMARY KEY, environment TEXT NOT NULL, symbol TEXT NOT NULL, contract TEXT NOT NULL,
     side TEXT NOT NULL, order_id TEXT, limit_price REAL, quantity REAL, filled_quantity REAL DEFAULT 0,
@@ -421,6 +421,39 @@ async function main() {
       { id: "unknown-ext-999", contract: "ETHUSDT", kind: "regular", reduceOnly: false },
     ],
   }, allowedForHype), /不能确认为只减仓/);
+
+  // Binance regular order IDs are per symbol. Both orders must be known individually.
+  const sharedId = "9223372036854775801";
+  const registered = new ManagedRestingOrders();
+  registered.add(sharedId, "DOGE_USDT");
+  registered.add(sharedId, "NVDA_USDT");
+  const readPending = (...symbols: string[]) => binancePendingOrderRisk(async path =>
+    path.endsWith("/openOrders") ? symbols.map(symbol => ({
+      symbol, orderId: sharedId, side: "BUY", positionSide: "LONG",
+    })) : []);
+  const evidence = await assertPendingOrdersReduceOnly({
+    getPendingOrderRisk: () => readPending("DOGEUSDT", "NVDAUSDT"),
+  }, registered);
+  assert.equal(evidence.count, 2);
+  assert.equal((await assertPendingOrdersReduceOnly({
+    getPendingOrderRisk: () => readPending("NVDAUSDT", "DOGEUSDT"),
+  }, registered)).fingerprint, evidence.fingerprint);
+  await assert.rejects(() => assertPendingOrdersReduceOnly({
+    getPendingOrderRisk: () => readPending("DOGEUSDT", "ETHUSDT"),
+  }, registered), /不能确认为只减仓/);
+  await assert.rejects(() => readPending("DOGEUSDT", "DOGEUSDT"), /重复编号/);
+
+  // An exchange order number alone is not evidence of ownership.
+  for (const [contract, kind] of [["ETHUSDT", "regular"], ["NVDAUSDT", "conditional"]]) {
+    await assert.rejects(() => assertPendingOrdersReduceOnly({
+      getPendingOrderRisk: async () => [{ id: "eq-rest-1", contract, kind, reduceOnly: false }],
+    }, allowedForHype), /不能确认为只减仓/);
+  }
+  for (const contract of ["DOGE_USDT", "DOGE-USDT-SWAP"]) {
+    await assertPendingOrdersReduceOnly({
+      getPendingOrderRisk: async () => [{ id: "107630430262", contract, kind: "regular", reduceOnly: false }],
+    }, allowedForHype);
+  }
 
   db.close();
   console.log("交易安全离线回归通过：主网参数、残仓、零/未知成交、熔断、互斥、资金费率、盘中止损、原生保护");

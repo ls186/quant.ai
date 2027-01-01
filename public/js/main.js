@@ -487,7 +487,7 @@ class TradingMonitor {
             if (tab) tab.style.display = this.tokenizedStockModuleEnabled ? '' : 'none';
             const aiEqTab = document.getElementById('ai-tab-equity');
             if (aiEqTab) aiEqTab.style.display = this.tokenizedStockModuleEnabled ? '' : 'none';
-            if (this.tokenizedStockModuleEnabled && !this.tradeSymbolCatalog?.equitiesLoaded) {
+            if (this.isLoggedIn && this.tokenizedStockModuleEnabled && !this.tradeSymbolCatalog?.equitiesLoaded) {
                 void this.loadTradeSymbolCatalog(true).then(() => {
                     const curSym = this.normalizeChartSymbol(this.tradeChart?.symbol || '');
                     if (curSym && this.isUsEquityTradeSymbol(curSym) && (!this.tradeChart?.candles?.length || this._renderedChartSymbol !== curSym)) {
@@ -504,7 +504,6 @@ class TradingMonitor {
         this.initLoginListeners();
         await this.checkLoginStatus();
         void this.loadFeatureFlags();
-        if (!this.isLoggedIn || (!this.isActiveTab('tab-scan') && !this.isActiveTab('tab-quant'))) this.initChart();
         this.initListeners();
         this.initConfigTooltips();
         this.initConfigDependencyGroups();
@@ -521,6 +520,7 @@ class TradingMonitor {
     async loadInitialDashboard() {
         if (!this.isLoggedIn) return;
         this._dashboardReadsDeferred = this.isActiveTab('tab-scan') || this.isActiveTab('tab-quant');
+        if (!this._dashboardReadsDeferred && !this.equityChart) void this.initChart();
         await Promise.allSettled([
             this.isActiveTab('tab-portfolio') ? this.loadPortfolioTab() : undefined,
             this._dashboardReadsDeferred ? undefined : this.loadDashboardOverview(),
@@ -1027,10 +1027,11 @@ class TradingMonitor {
     }
 
     async updateChart() {
+        if (!this.isLoggedIn) return;
         const range = this.equityRange;
         const requestId = this._equityChartRequestId = (this._equityChartRequestId || 0) + 1;
         const status = document.getElementById('equity-chart-status');
-        const current = () => requestId === this._equityChartRequestId && range === this.equityRange;
+        const current = () => this.isLoggedIn && requestId === this._equityChartRequestId && range === this.equityRange;
         if (status) status.textContent = '正在加载…';
         try {
             const data = await this.fetchJsonOnce(
@@ -1372,6 +1373,7 @@ class TradingMonitor {
     }
 
     async loadTradeSymbolCatalog(force = false) {
+        if (!this.isLoggedIn) return this.tradeSymbolCatalog;
         const needEquities = Boolean(this.tokenizedStockModuleEnabled) && !this.tradeSymbolCatalog.equitiesLoaded;
         if (this.tradeSymbolCatalog.loaded && !force && !needEquities) return this.tradeSymbolCatalog;
         try {
@@ -6772,18 +6774,28 @@ class TradingMonitor {
             this.setTradeChartSymbolValue(sym, { triggerChange: true });
             document.querySelector('.portfolio-trades-section')?.scrollIntoView({ block: 'nearest' });
         };
+        const orderForAction = (button, id) => {
+            const symbol = button.closest('[data-open-order-symbol]')?.dataset.openOrderSymbol;
+            if (!symbol || !id) return null;
+            const matches = (this._portfolioOpenOrders || []).filter(o =>
+                String(o.id) === id && this.normalizeChartSymbol(o.symbol) === symbol);
+            if (matches.length !== 1) return null;
+            const order = matches[0];
+            // Use the local primary key when available, even if another contract has the same exchange ID.
+            return order.restingOrderId ? { ...order, id: order.restingOrderId } : order;
+        };
         document.getElementById('open-orders-list')?.addEventListener('click', (event) => {
             const modBtn = event.target.closest('[data-order-modify]');
             if (modBtn) {
                 event.stopPropagation();
-                const ord = (this._portfolioOpenOrders || []).find((o) => String(o.id) === String(modBtn.dataset.orderModify));
+                const ord = orderForAction(modBtn, modBtn.dataset.orderModify);
                 if (ord && window.PositionOpsDrawer) window.PositionOpsDrawer.openModifyRestingOrder(ord);
                 return;
             }
             const cancelBtn = event.target.closest('[data-order-cancel]');
             if (cancelBtn) {
                 event.stopPropagation();
-                const ord = (this._portfolioOpenOrders || []).find((o) => String(o.id) === String(cancelBtn.dataset.orderCancel));
+                const ord = orderForAction(cancelBtn, cancelBtn.dataset.orderCancel);
                 if (ord && window.PositionOpsDrawer) window.PositionOpsDrawer.cancelOrder(ord);
                 return;
             }

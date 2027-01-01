@@ -122,7 +122,7 @@ function createMockExchangeClient(overrides: Record<string, any> = {}): any {
       quantoMultiplier: 1,
       minNotional: 5,
     }),
-    getFuturesAccount: async () => ({ available: 500, total: 1000 }),
+    getFuturesAccount: async () => ({ available: 500, total: 1000, unrealisedPnl: 0 }),
     getFuturesPositions: async () => ([
       {
         contract: "SOL_USDT",
@@ -312,6 +312,32 @@ async function runTests() {
       { db, client },
     );
     assert.equal(okLimit.success, true);
+
+    const attempts: string[] = [];
+    const sameId = createMockExchangeClient({
+      getOpenOrders: async () => ["NVDA_USDT", "SOL_USDT"].map(contract =>
+        ({ id: "999", contract, type: "LIMIT", reduceOnly: false, status: "NEW" })),
+      cancelOrder: async (_id: string, contract: string) => {
+        attempts.push(contract);
+        return { id: _id, status: "CANCELED" };
+      },
+    });
+    const deps = { db, client: sameId };
+    assert.equal((await cancelUnifiedManualOrder({ orderId: "999" }, deps)).success, false);
+    assert.equal((await cancelUnifiedManualOrder({ orderId: "999", symbol: "ETH" }, deps)).success, false);
+    await db.execute({
+      sql: "INSERT INTO llm_resting_orders (id, environment, symbol, contract, side, order_id, status) VALUES ('local-sol', ?, 'SOL', 'SOL_USDT', 'long', '999', 'preparing')",
+      args: [quantEnvironment().id],
+    });
+    assert.equal((await cancelUnifiedManualOrder({ orderId: "999", contract: "NVDAUSDT" }, deps)).success, true);
+    assert.deepEqual(attempts, ["NVDA_USDT"], "a local crypto order must not intercept an equity cancellation");
+    await db.execute({
+      sql: "INSERT INTO llm_resting_orders (id, environment, symbol, contract, side, order_id, status) VALUES ('local-btc', ?, 'BTC', 'BTC_USDT', 'long', '999', 'preparing')",
+      args: [quantEnvironment().id],
+    });
+    assert.equal((await cancelUnifiedManualOrder({ orderId: "999" }, deps)).success, false);
+    assert.equal((await cancelUnifiedManualOrder({ orderId: "999", symbol: "SOL" }, deps)).success, false);
+    assert.deepEqual(attempts, ["NVDA_USDT"]);
     console.log("  ✅ 6. 统一撤单拦截原生止损单并放行普通限价单");
   }
 
