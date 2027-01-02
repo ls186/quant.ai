@@ -89,6 +89,27 @@ try {
     assert.match(states[1],/重评任务状态未核实/);
     assert.match(states[2],/重评条件失效，已跳过/);
     assert.match(states[3],/重评任务失败，原因待核/);
+    for (const locale of ["zh-CN","en-US","zh-CN"]) {
+        const detail = await page.evaluate(({locale,cycle})=>{
+            const picker = document.querySelector("[data-language-picker]");
+            picker.value=locale;
+            picker.dispatchEvent(new Event("change",{bubbles:true}));
+            const budgetRejection={stage:"recheck",symbol:"AAVE",side:"long",execution:"ioc",reason:"micro_drift",
+                requested:0.25,allowed:0.1,capacity:10,spreadBps:1,limit:"liquidity",
+                failures:[{check:"quantity",actual:0.25,ceiling:0.10500000000000001}]};
+            const pane=document.querySelector("#ai-detail-body");
+            window.PortfolioAuditBridge.renderCycleDetail({...cycle,reason:"budget_changed",
+                audit:{...cycle.audit,quoteRejection:null,budgetRejection}},pane);
+            const rows=[...pane.querySelectorAll(".ph-reason-row")];
+            return {lang:document.documentElement.lang,body:rows.map(el=>el.innerText).join(" "),
+                fits:rows.every(el=>el.scrollWidth<=el.clientWidth+1)};
+        }, {locale,cycle:portfolio.cycles[0]});
+        assert.equal(detail.lang,locale);
+        assert(detail.fits);
+        assert.doesNotMatch(detail.body,/micro_drift|budget_changed|liquidity/);
+        for (const term of locale==="en-US" ? ["Quantity limit","Market depth","0.25 > 0.105"] :
+            ["数量上限","盘口深度","0.25 > 0.105"]) assert(detail.body.includes(term),term);
+    }
     assert.deepEqual(errors,[]);
     console.log("PASS offline portfolio browser, paginated logs, filters and audit evidence");
 } catch (err) {

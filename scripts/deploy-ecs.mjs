@@ -84,7 +84,7 @@ export function collectManifest(root) {
     }
   }
   for (const name of ['dist', 'public', 'public-compressed']) if (existsSync(join(root, name))) walk(name);
-  for (const file of ['dist/index.js', 'dist/forward-report.cjs', 'dist/board-curated.cjs', 'dist/board-storage.cjs', 'public/index.html']) {
+  for (const file of ['dist/index.js', 'dist/forward-report.cjs', 'dist/board-curated.cjs', 'dist/board-storage.cjs', 'dist/paper-replay.cjs', 'public/index.html']) {
     if (!files[file]) throw new Error(`Missing ${file}. Run npm run build first.`);
   }
   const lock = JSON.parse(readFileSync(join(root, 'package-lock.json'), 'utf8'));

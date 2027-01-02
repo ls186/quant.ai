@@ -1,6 +1,7 @@
 import type { Client } from "@libsql/client";
 import { evaluateAccountSafetySnapshot,type AccountSafetySnapshot,type AccountSafetyReason } from "./accountSafetyMath";
 import { valuePaperAccount,paperAccountHash,type PaperAccountValuationInput } from "./paperAccountValuation";
+import { preparePaperAccountReplay } from "./paperReplay";
 
 export const PAPER_ACCOUNT_SQL=[
   `CREATE TABLE IF NOT EXISTS quant_paper_account_observations (
@@ -20,8 +21,15 @@ export type PaperAccountRecord={protocol:1;source:string;revision:number;observe
   decision:ReturnType<typeof evaluateAccountSafetySnapshot>;
   halt:{reason:AccountSafetyReason;triggeredAt:number;revision:number}|null;previousDigest:string|null;digest:string};
 
-/** Explicit initial capital is immutable per source. A rebound/config change cannot erase the halt. */
 export async function recordPaperAccountObservation(db:Client,input:PaperAccountValuationInput,policy:AccountSafetySnapshot["policy"],
+  assertContext?:(reader:Pick<Client,"execute">)=>Promise<void>) {
+  await preparePaperAccountReplay(db,input.source);
+  return commitPaperAccountObservation(db,input,policy,assertContext);
+}
+
+/** Requires the prepared exit history to match the transaction. A rebound
+ * or config change cannot erase an existing halt or alter initial capital. */
+export async function commitPaperAccountObservation(db:Client,input:PaperAccountValuationInput,policy:AccountSafetySnapshot["policy"],
   assertContext?:(reader:Pick<Client,"execute">)=>Promise<void>) {
   const tx=await db.transaction("write");
   try {
@@ -35,7 +43,7 @@ export async function recordPaperAccountObservation(db:Client,input:PaperAccount
       if(previous.initialEquity!==input.initialEquity)throw new Error("纸面账户初始资金不能在已有历史中改变");
       if(input.observedAt<=previous.observedAt)throw new Error("纸面账户观察时钟必须递增");
     }
-    const valuation=await valuePaperAccount(tx,input);
+    const valuation=await valuePaperAccount(tx,input,input.observedAt,"commit");
     const decision=evaluateAccountSafetySnapshot({protocol:1,currentEquity:valuation.currentEquity,initialEquity:input.initialEquity,
       peakEquity:previous?.peakEquity??input.initialEquity,policy});
     const revision=(previous?.revision??0)+1;

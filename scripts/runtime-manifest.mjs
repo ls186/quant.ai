@@ -22,7 +22,7 @@ export function inventoryRuntime(root) {
     result.push({path:name,bytes:info.size,sha256:createHash('sha256').update(readFileSync(path)).digest('hex')});
   };
   for(const name of [...directories,...files,...bundledNativeFiles(root)])visit(join(root,name));
-  for(const required of ['dist/index.js','dist/build-identity.json','dist/board-curated.cjs','dist/board-storage.cjs','public/index.html'])
+  for(const required of ['dist/index.js','dist/build-identity.json','dist/board-curated.cjs','dist/board-storage.cjs','dist/paper-replay.cjs','public/index.html'])
     if(!result.some(file=>file.path===required))throw new Error(`Missing runtime file: ${required}`);
   return {version:1,scope:'runtime-files',files:result.sort((a,b)=>a.path<b.path?-1:a.path>b.path?1:0),
     limitations:['Does not validate dependencies, secrets, runtime config, database, process topology or exchange state.',

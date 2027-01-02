@@ -517,6 +517,41 @@ if (emergency) {
 		assert.equal(reserved.status, "released");
 		assert.equal(reserved.remaining, 0);
 
+		// Only the final book loses depth. Both allocation failure and a smaller valid
+		// allocation must release the IOC reservation without dispatch.
+		for (const depth of [0.01, 0.1]) {
+			liveBid = 99.99; liveAsk = 100;
+			const s = await capturePortfolio({
+				db, client, ...cfg, cycle: "depth-" + depth, allowed: ["BTC", "ETH", "SOL"], risk,
+				eventRisk: async () => ({ blocked: false, reasons: [] }),
+			});
+			const plan = baseline(s);
+			job.options.cycle = s.cycle;
+			const thin = Object.assign(Object.create(client), {
+				getOrderBook: async () => ({bids:[{p:liveBid,s:160000}],asks:[{p:liveAsk,s:depth}]}),
+			});
+			const result = await dispatchContext.run({ job, leaseOwner: "fixture", valid: true, positions: [] },
+				() => evaluatePortfolio(db, s, {
+					now: Date.now, assertCurrent: async () => {},
+					complete: async () => ({ text: JSON.stringify(plan), model: "fixture", usage: {} }),
+					execute: (snapshot, v) => executePortfolio(db, thin, snapshot, v, async () => {}, risk),
+				}));
+			assert.equal(result.reasonCode, "budget_changed");
+			assert.equal(driftSubmitted, 0);
+			const [cycle] = await history(db, s.environment, 1, s.snapshotId);
+			const action = cycle.actions.find(a => a.action === "select")!;
+			assert.equal(action.status, "released");
+			const {budgetRejection} = JSON.parse(String(action.receipt));
+			assert.equal(budgetRejection.reason, depth === 0.01 ? "minimum_order" : "micro_drift");
+			assert.equal(budgetRejection.capacity, depth * 100);
+			assert.equal(budgetRejection.execution, "ioc");
+			if (depth === 0.1) {
+				assert.equal(budgetRejection.limit, "liquidity");
+				assert.deepEqual(budgetRejection.failures.map((f: any) => f.check), ["quantity"]);
+			}
+			assert.equal(auditCycle(cycle).audit.group, "blocked");
+			assert.deepEqual(auditCycle(cycle).audit.budgetRejection, budgetRejection);
+		}
 		// In-band slight adverse drift (+0.08%, inside approved band) must succeed and respect range & risk cap.
 		liveBid = 99.99; liveAsk = 100.00;
 		const sIn = await capturePortfolio({
@@ -847,6 +882,43 @@ if (emergency) {
 			);
 			assert.equal(collapseRes.reasonCode, "budget_changed", JSON.stringify(collapseRes));
 			assert.equal(restingSubmitted, 1, "no order should be submitted on large budget collapse");
+			await recoverPortfolio(db, gtxClient);
+			const [denied] = await history(db, sCollapse.environment, 1, sCollapse.snapshotId);
+			const selected = denied.actions.find(a => a.action === "select")!;
+			assert.equal(denied.status, "failed");
+			assert.equal(denied.reason, "budget_changed");
+			assert.equal(selected.status, "failed");
+			const receipt = JSON.parse(String(selected.receipt));
+			assert.equal(receipt.execution, "gtx");
+			assert.equal(receipt.orderId, null);
+			assert.equal(receipt.quantity, 0);
+			const evidence = receipt.budgetRejection;
+			assert.equal(evidence.execution, "gtx");
+			assert.equal(evidence.reason, "micro_drift");
+			assert.equal(evidence.requested, receipt.requested);
+			assert(evidence.requested > evidence.allowed * 1.05);
+			assert.deepEqual(evidence.failures.map((f: any) => f.check), ["quantity", "risk"]);
+			assert(evidence.failures.every((f: any) => f.actual > f.ceiling));
+			assert.equal(auditCycle(denied).audit.group, "blocked");
+			assert.deepEqual(auditCycle(denied).audit.budgetRejection, evidence);
+			const steps = (await db.execute({
+				sql:"SELECT stage,reason FROM ai_portfolio_execution_steps WHERE cycle_id=? AND status='failed'",
+				args:[sCollapse.snapshotId],
+			})).rows;
+			assert.deepEqual(steps.map(x => [x.stage,x.reason]), [["recheck","budget_changed"]]);
+			// Missing, inconsistent or mixed receipts must still surface as incidents.
+			for (const patch of [
+				{orderId:"unknown"}, {quantity:1}, {uid:"unknown"}, {state:"uncertain"},
+				{price:100}, {fee:0.1}, {limit:0}, {budgetRejection:{...evidence, capacity:null}},
+				{budgetRejection:{...evidence, failures:evidence.failures.slice(1)}},
+				{budgetRejection:undefined}, {budgetRejection:{...evidence, reason:"untrusted"}},
+				{budgetRejection:{...evidence, side:"short"}}, {budgetRejection:{...evidence, failures:[]}},
+				{budgetRejection:{...evidence, requested:0}}, {budgetRejection:{...evidence, execution:"ioc"}},
+			]) {
+				const audit = auditCycle({...denied, actions:[{...selected, receipt:JSON.stringify({...receipt,...patch})}]}).audit;
+				assert.equal(audit.group, "issue");
+				assert.equal(audit.budgetRejection, null);
+			}
 		} finally {
 			if (origRestingEnv === undefined) delete process.env.LLM_RESTING_LIMIT_ORDER_ENABLED;
 			else process.env.LLM_RESTING_LIMIT_ORDER_ENABLED = origRestingEnv;

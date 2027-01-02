@@ -1,4 +1,5 @@
 import { PAPER_ACCOUNT_SQL } from "./paperAccountStore";
+import { PAPER_REPLAY_GUARD_SQL } from "./paperReplayGuard";
 import {REDUCTION_REQUEST_SQL} from './reductionRequestSchema';
 import {advanceRiskConfigRevision} from './riskConfigRevision';
 import {assertExpectedQuantConfigRevision, assertQuantConfigPrecondition, assertQuantConfigDeadline, quantConfigRevision, QuantConfigRevisionConflict, type QuantConfigPrecondition} from './configRevision';
@@ -33,6 +34,7 @@ export function initQuantStorage(db: Client = quantDb) {
                 PAPER_EXIT_STATE_SQL,
                 ...REDUCTION_REQUEST_SQL,
                 PAPER_EXIT_OBSERVATION_SQL,
+                ...PAPER_REPLAY_GUARD_SQL,
                 PAPER_EXIT_FILLS_SQL,
                 ...PAPER_FUNDING_SQL,
                 ...PAPER_ACCOUNT_SQL,

@@ -123,6 +123,8 @@ export const safetySuites = {
     'quantFundingIntegrity.test.ts',
     'paperAccountAdmission.test.ts',
     'paperAccountHistory.test.ts',
+    'paperFundingMonitor.test.ts',
+    'paperReplayIsolation.test.ts',
     'nativeProtectionRecovery.test.ts',
     'nativeLegScheduler.test.ts',
     'nativeReductionConcurrency.test.ts',

@@ -1,5 +1,6 @@
 import type { Client } from "@libsql/client";
 import type { QuoteRejection } from "./executionDiagnostics";
+import { readBudgetRejection } from "./budgetRejection";
 
 export const portfolioWindow = 50;
 
@@ -101,7 +102,7 @@ export function auditCycle(c: Cycle, seen = new Set<string>()) {
 	const validStates = resting ? ["open","resting","partially_filled"] : ["filled","settled","partially_filled"];
 	const validReasons = ["protected","closed_after_fill","partially_filled","filled","settled","portfolio_resting"];
 	const uidParts = /^(.+)-(long|short)-medium_term-/.exec(uid);
-	const consistent = !!r && (!!auth || standalone) && !receiptUncertain && !("quoteRejection" in r) &&
+	const consistent = !!r && (!!auth || standalone) && !receiptUncertain && !("quoteRejection" in r) && !("budgetRejection" in r) &&
 		[r.state, r.status, r.intentState].every(v => v === undefined || (typeof v === "string" && validStates.includes(v))) &&
 		[r.reasonCode, r.reason, c.reason].every(v => v == null || (typeof v === "string" && validReasons.includes(v))) &&
 		(r.symbol === undefined || r.symbol === auth?.symbol) &&
@@ -116,7 +117,9 @@ export function auditCycle(c: Cycle, seen = new Set<string>()) {
 	const duplicate = confirmed && seen.has(uid);
 	const filled = confirmed && !duplicate;
 	if (filled) seen.add(uid);
-	const risk = riskReasons.has(reason) && (released ||
+	const budgetRejection = reason === "budget_changed" && c.mode === "execute" && entry?.intent_id && entry.status === status
+		? readBudgetRejection(r,auth,status) : null;
+	const risk = !!budgetRejection || riskReasons.has(reason) && (released ||
 		((status === "rejected" || status === "blocked") && entry?.receipt == null));
 	const quoteRejection = reservationReleased && reason === "portfolio_quote" && c.mode === "execute"
 		? readRejection(r,auth) : null;
@@ -125,11 +128,11 @@ export function auditCycle(c: Cycle, seen = new Set<string>()) {
 		(fillStates.has(status) && !entry && !c.actions.some(a => fillStates.has(String(a.status)))) ||
 		(Array.isArray(c.blocks) && c.blocks.some(b => ["daily_loss_unknown","inventory_mismatch","unverified_order","account_halt","unverified_position"].includes(b))) ||
 		(problems.has(status) && !risk) ||
-		c.actions.some(a => problems.has(String(a.status)) && !(risk && a === entry && a.status === "rejected")) ||
+		c.actions.some(a => problems.has(String(a.status)) && !(risk && a === entry && (a.status === "rejected" || budgetRejection))) ||
 		(!!entry && entry.status !== status && !["shadow","reviewed"].includes(status)) ||
 		(!!entry && fillStates.has(String(entry.status)) && !confirmed) ||
 		(status === "resting" && (!pending || (r?.quantity !== 0 && !confirmed))) ||
-		(status === "released" && !unfilled && !(risk && (entry?.receipt == null || quoteRejection)));
+		(status === "released" && !unfilled && !(risk && (entry?.receipt == null || quoteRejection || budgetRejection)));
 	const blocked = risk && !issue;
 	const inactive = !issue && !filled && !pending && !blocked &&
 		(status === "shadow" || (status === "reviewed" &&
@@ -138,7 +141,7 @@ export function auditCycle(c: Cycle, seen = new Set<string>()) {
 		filled ? "filled" : inactive ? "inactive" : "other";
 	return {
 		audit: { group, filled, pending, issue, blocked, inactive, duplicate, reservationReleased,
-			quoteRejection: blocked ? quoteRejection : null, unfilled },
+			quoteRejection: blocked ? quoteRejection : null, budgetRejection: blocked ? budgetRejection : null, unfilled },
 		receipt: r,
 	};
 }

@@ -89,7 +89,7 @@ export async function assertPaperAccountAdmission(db:Pick<Client,"execute">,proo
   const input={source:proof.source,initialEquity:account.initialEquity,marks,observedAt:account.observedAt};
   // Re-read the ledger in this write transaction once. Both clocks must accept the same evidence.
   // With the marks fixed, only the timestamp changes in the verified valuation at the later clock.
-  const {digest,...current}=await valuePaperAccount(db,input,now);
+  const {digest,...current}=await valuePaperAccount(db,input,now,"admission");
   if(digest!==account.valuation.digest)throw new Error("paper_account_ledger_changed: 持仓、费用或资金费在观察后变化");
   const valuationDigest=paperAccountHash({...current,observedAt:now});
   const order=proof.order;

@@ -11,15 +11,15 @@ write('package.json','{}');
 write('.env','fixture secret not inventoried');write('.voltagent/trading.db','fixture database not inventoried');
 write('package-lock.json','{}');
 write('dist/forward-report.cjs','report');
-for (const worker of ['board-curated.cjs','board-storage.cjs']) {
+for (const worker of ['board-curated.cjs','board-storage.cjs','paper-replay.cjs']) {
   for (const inventory of [collectManifest,inventoryRuntime]) {
     assert.throws(()=>inventory(root), error=>error.message.includes(worker), `Must reject missing ${worker}`);
   }
   write(`dist/${worker}`,worker);
 }
 const deployment=collectManifest(root);
-assert(deployment.files['dist/board-curated.cjs'] && deployment.files['dist/board-storage.cjs']);
-const baseline=inventoryRuntime(root);assert.equal(baseline.files.length,10);assert(verifyRuntime(root,baseline).ok);
+assert(deployment.files['dist/board-curated.cjs'] && deployment.files['dist/board-storage.cjs'] && deployment.files['dist/paper-replay.cjs']);
+const baseline=inventoryRuntime(root);assert.equal(baseline.files.length,11);assert(verifyRuntime(root,baseline).ok);
 write('dist/runtime-manifest.json',JSON.stringify(baseline));assert(verifyRuntime(root,baseline).ok,'Manifest must not hash itself');
 write('public/index.html','stale page');assert.deepEqual(verifyRuntime(root,baseline).changed,['public/index.html']);
 write('public/index.html','public/index.html');unlinkSync(join(root,'public-compressed/index.html.gz'));

@@ -1,6 +1,6 @@
 import type { Client } from "@libsql/client";
-import { auditPaperExitFunding, auditPaperFundingAtObservation } from "./paperExitFundingAudit";
-import { replayExitObservations } from "./exitObservationReplay";
+import { auditVerifiedPaperFunding } from "./paperExitFundingAudit";
+import { exitHistory, preparePaperReplay, readPaperExits } from "./paperReplay";
 import { validateResearchFunding, type ResearchFunding } from "./researchFunding";
 
 export const PAPER_FUNDING_SQL=[
@@ -26,14 +26,14 @@ export const PAPER_FUNDING_SQL=[
 /** Caller captures history first. No network or model requests inside the write transaction. */
 export async function recordPaperFunding(db:Client,positionId:string,value:ResearchFunding,maximumRows=20000) {
   if(!Number.isSafeInteger(maximumRows)||maximumRows<1||maximumRows>100000)throw new Error("纸面资金费读取上限无效");
+  await preparePaperReplay(db,positionId,[],maximumRows);
   const tx=await db.transaction("write");
   try {
     const position=(await tx.execute({sql:"SELECT p.*,e.payload AS entry_payload FROM quant_paper_positions p LEFT JOIN quant_events e ON e.id=p.id WHERE p.id=?",args:[positionId]})).rows[0];
     if(!position)throw new Error("纸面资金费持仓不存在");
-    const rows=(await tx.execute({sql:"SELECT * FROM quant_paper_exit_observations WHERE position_id=? ORDER BY revision LIMIT ?",args:[positionId,maximumRows+1]})).rows;
     const funding=validateResearchFunding(value,Number(position.opened_at),Number(position.closed_at));
-    await assertFundingPrefix(tx,positionId,rows,funding);
-    const raw=auditPaperExitFunding(position as any,rows as any,funding,maximumRows);
+    const {full}=await fundingHistory(tx,positionId,funding,maximumRows);
+    const raw=auditVerifiedPaperFunding(position as any,full,funding,false);
     const audit={...raw,runtimeBudgetPaymentsRecorded:true,
       limitations:raw.limitations.filter(s=>s!=="funding_not_booked_by_readonly_audit").concat("funding_coverage_only_for_recorded_closed_positions")};
     const encoded=JSON.stringify(audit),snapshot=JSON.stringify(funding);
@@ -57,17 +57,21 @@ export async function recordPaperFunding(db:Client,positionId:string,value:Resea
 }
 
 type FundingTx=Awaited<ReturnType<Client["transaction"]>>;
-async function assertFundingPrefix(tx:FundingTx,id:string,rows:any[],funding:ResearchFunding) {
+async function fundingHistory(tx:FundingTx,id:string,funding:ResearchFunding,maximumRows:number) {
   const prior=(await tx.execute({sql:"SELECT * FROM quant_paper_funding_coverage WHERE position_id=? ORDER BY through DESC LIMIT 1",args:[id]})).rows[0];
-  if(!prior)return;
+  const cutoffs=prior ? [Number(prior.through),funding.through] : [funding.through];
+  const evidence=await readPaperExits(tx,id,cutoffs,{limit:maximumRows});
+  const history=evidence.history ?? exitHistory(evidence.rows,cutoffs,maximumRows);
+  if(!prior)return history;
   const through=Number(prior.through),snapshot=JSON.parse(String(prior.snapshot)),audit=JSON.parse(String(prior.payload));
-  const replay=replayExitObservations(rows.filter(r=>Number(r.observed_at)<=through),100000);
+  const replay=history.prefixes.get(through)?.replay;
   if(funding.through<through||funding.source!==snapshot.source||funding.contract!==snapshot.contract||funding.from!==snapshot.from||
     JSON.stringify(funding.events.filter(e=>e.t<=through))!==JSON.stringify(snapshot.events)||
-    !replay.verified||replay.evidenceDigest!==audit.exitEvidenceDigest)
+    !replay?.verified||replay.evidenceDigest!==audit.exitEvidenceDigest)
     throw new Error("纸面资金费已覆盖的历史输入发生变化或覆盖倒退");
+  return history;
 }
-async function writeFundingCash(tx:FundingTx,id:string,flows:ReturnType<typeof auditPaperExitFunding>["cashFlows"],allowInsert=true) {
+async function writeFundingCash(tx:FundingTx,id:string,flows:ReturnType<typeof auditVerifiedPaperFunding>["cashFlows"],allowInsert=true) {
   for(const flow of flows) {
     const encoded=JSON.stringify(flow);
     const old=(await tx.execute({sql:"SELECT * FROM quant_paper_funding_cash WHERE position_id=? AND timestamp=? AND rate_type=?",args:[id,flow.at,flow.rateType]})).rows[0];
@@ -85,25 +89,22 @@ async function writeFundingCash(tx:FundingTx,id:string,flows:ReturnType<typeof a
 /** Persist an observed prefix even if exits have advanced while historical rates were loading. */
 export async function recordPaperFundingCoverage(db:Client,id:string,value:ResearchFunding,maximumRows=20000) {
   if(!Number.isSafeInteger(maximumRows)||maximumRows<1||maximumRows>100000)throw new Error("纸面资金费读取上限无效");
+  await preparePaperReplay(db,id,[value.through],maximumRows);
   const tx=await db.transaction("write");
   try {
     const position=(await tx.execute({sql:"SELECT p.*,e.payload AS entry_payload FROM quant_paper_positions p LEFT JOIN quant_events e ON e.id=p.id WHERE p.id=?",args:[id]})).rows[0];
     if(!position)throw new Error("纸面资金费持仓不存在");
-    const all=(await tx.execute({sql:"SELECT * FROM quant_paper_exit_observations WHERE position_id=? ORDER BY revision LIMIT ?",args:[id,maximumRows+1]})).rows;
-    const full=replayExitObservations(all as any,maximumRows);
-    if(!full.verified||full.positions!==1||full.netPnl!==Number(position.pnl))throw new Error("纸面资金费当前账本不可重放");
-    const first=JSON.parse(String(all[0].payload)),last=JSON.parse(String(all.at(-1)!.payload));
-    const remaining=last.settlement?.remaining??last.event.quantity;
-    if((position.status==="closed"?first.event.quantity:remaining)!==Number(position.quantity)||
-      (position.status==="closed")!==(remaining===0)||!["open","closed"].includes(String(position.status)))throw new Error("纸面资金费当前数量不一致");
     const funding=validateResearchFunding(value,Number(position.opened_at),value.through);
-    const rows=all.filter(r=>Number(r.observed_at)<=funding.through);
-    if(!rows.length||Number(rows.at(-1)!.observed_at)!==funding.through)throw new Error("资金费覆盖必须截止于已记录观察");
-    const prefix=replayExitObservations(rows as any,maximumRows),tail=JSON.parse(String(rows.at(-1)!.payload));
-    const quantity=tail.settlement?.remaining??tail.event.quantity;
-    const raw=auditPaperFundingAtObservation({...position,status:quantity===0?"closed":"open",quantity:quantity||first.event.quantity,
-      pnl:prefix.netPnl,closed_at:quantity===0?funding.through:null} as any,rows as any,funding,maximumRows);
-    await assertFundingPrefix(tx,id,all,funding);
+    const {full,prefixes}=await fundingHistory(tx,id,funding,maximumRows);
+    if(full.replay.netPnl!==Number(position.pnl))throw new Error("纸面资金费当前账本不可重放");
+    const {remaining}=full;
+    if((position.status==="closed"?full.quantity:remaining)!==Number(position.quantity)||
+      (position.status==="closed")!==(remaining===0)||!["open","closed"].includes(String(position.status)))throw new Error("纸面资金费当前数量不一致");
+    const prefix=prefixes.get(funding.through);
+    if(!prefix)throw new Error("资金费覆盖必须截止于已记录观察");
+    const quantity=prefix.remaining;
+    const raw=auditVerifiedPaperFunding({...position,status:quantity===0?"closed":"open",quantity:quantity||full.quantity,
+      pnl:prefix.replay.netPnl,closed_at:quantity===0?funding.through:null} as any,prefix,funding,true);
     const audit={...raw,runtimeBudgetPaymentsRecorded:true,limitations:raw.limitations.filter(s=>s!=="funding_not_booked_by_readonly_audit").concat("funding_coverage_ends_at_recorded_observation")};
     const encoded=JSON.stringify(audit),snapshot=JSON.stringify(funding);
     const saved=(await tx.execute({sql:"SELECT * FROM quant_paper_funding_coverage WHERE position_id=? AND through=?",args:[id,funding.through]})).rows[0];

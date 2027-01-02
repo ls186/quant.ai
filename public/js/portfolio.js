@@ -602,6 +602,7 @@
 		if (a.duplicate) parts.push(text("重复开仓回执"));
 		if (a.blocked) parts.push(text("风控拦截"));
 		if (a.quoteRejection) parts.push(text("开仓未发单"));
+		if (a.budgetRejection) parts.push(budgetReason(a.budgetRejection));
 		if (a.filled) parts.push(text("开仓成交"));
 		if (a.pending) parts.push(text("挂单中"));
 		if (a.unfilled) parts.push(text("委托未成交"));
@@ -610,6 +611,30 @@
 		if (!parts.length) parts.push(label(c.status));
 		if (c.recheckStatus) parts.push(text(recheckStates[c.recheckStatus] || recheckStates.unknown));
 		return parts.join(" · ");
+	}
+	function budgetReason(b) {
+		const reason = b.reason === "micro_drift" ? b.limit : b.reason;
+		if (reason === "ai") return text("AI 风险预算不足");
+		if (reason === "liquidity") return text("盘口深度限制");
+		if (reason === "spread") return text("买卖价差超限");
+		return reason ? label(reason) : text("预算复核超限");
+	}
+	function budgetDetail(b) {
+		const names = { quantity:"数量上限", available:"可用保证金对应的名义上限",
+			gross:"总敞口剩余额度", side:"同向敞口剩余额度", risk:"预计亏损上限" };
+		const row = node("div");
+		row.className = "ph-reason-row";
+		row.append(part("span","ph-inline-label",budgetReason(b)));
+		for (const f of b.failures) {
+			const actual = Number(f.actual.toPrecision(12)), ceiling = Number(f.ceiling.toPrecision(12));
+			const pair = actual > ceiling ? [actual,ceiling] : [f.actual,f.ceiling];
+			row.append(part("span","",text(names[f.check])+" "+pair.join(" > ")+(f.check==="quantity" ? "" : " USDT")));
+		}
+		if (Number.isFinite(b.capacity) && b.capacity >= 0)
+			row.append(part("span","",text("一档盘口容量")+" "+num(b.capacity,8)+" USDT"));
+		if (Number.isFinite(b.spreadBps))
+			row.append(part("span","",text("价差")+" "+num(b.spreadBps,4)+" bps"));
+		return row;
 	}
 	function describe(c) {
 		const plan = c.plan;
@@ -674,6 +699,7 @@
 		} else if (c.reason === "portfolio_quote") {
 			verdictBox.append(part("div","ph-reason-row",text("缺少完整拦截证据，请核对委托回执")));
 		}
+		if (c.audit?.budgetRejection) verdictBox.append(budgetDetail(c.audit.budgetRejection));
 
 		const rawReasons=[...new Set([c.reason,...(c.blocks||[])].filter(Boolean))];
 		if(rawReasons.length){

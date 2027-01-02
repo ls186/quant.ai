@@ -4,6 +4,7 @@ import { readPaperAccountHalt } from "./paperAccountStore";
 import type { DynamicReduceObservation } from "./dynamicReduceEvent";
 import { assertMarkPriceObservation,type MarkPriceObservation } from "../services/markPriceObservation";
 import { startPaperFundingMonitor, stopPaperFundingMonitor } from "./paperFundingMonitor";
+import { stopPaperReplay } from "./paperReplay";
 import { capturePaperSoftObservation } from "./paperSoftObservation";
 import type { SoftExitObservation } from "./exitEventState";
 import { applyPaperExitEvent } from "./paperExitStateStore";
@@ -152,6 +153,7 @@ export function startQuantPaperMonitor() {
 export function stopQuantPaperMonitor() {
     stopPaperFundingMonitor();
     stopPaperAccountMonitor();
+    stopPaperReplay();
 	scheduler?.stop();
 	scheduler = undefined;
 }

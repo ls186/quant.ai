@@ -48,6 +48,7 @@ const logger = createLogger({ name: "portfolio-executor", level: "info" });
 import type { PortfolioSnapshot } from "./snapshot";
 import type { LiveAccountRisk } from "../services/accountSafety";
 import { assertEntryFresh, entryStep, executionReason, finalQuoteWindowMs } from "./executionDiagnostics";
+import { recordRestingBudgetRejection, type BudgetFailure, type BudgetRejection } from "./budgetRejection";
 
 async function currentEntry(
 	db: Client,
@@ -59,6 +60,7 @@ async function currentEntry(
 	risk: LiveAccountRisk | null,
 	orderPrice: number,
 	orderQty: number,
+	onBudgetRejection: (evidence: BudgetRejection) => void,
 ) {
 	const { candidate, sizing } = v.entry!;
 	const q = candidate.quote;
@@ -192,8 +194,18 @@ async function currentEntry(
 		s.adaptation?.knobs.riskScale ?? 1,
 	);
 	if (updated.ok && updated.leverage !== sizing.leverage) throw Error("portfolio_leverage_changed");
-	if (!updated.ok)
+	const rejectBudget = (failures: BudgetFailure[]): never => {
+		onBudgetRejection({
+			stage: "recheck", symbol: q.symbol, side: q.side, execution: v.entry!.maker ? "gtx" : "ioc",
+			reason: updated.ok ? "micro_drift" : updated.reason,
+			requested: orderQty, allowed: updated.ok ? updated.quantity : null,
+			capacity: Number.isFinite(capacity) ? capacity : null,
+			spreadBps: Number.isFinite(liveSpreadBps) ? liveSpreadBps : null,
+			limit: updated.ok ? updated.limits.at(-1)?.reason ?? null : null, failures,
+		});
 		throw Error("budget_changed");
+	};
+	if (!updated.ok) return rejectBudget([]);
 	if (orderQty > updated.quantity) {
 		// Allow bounded <= 5% micro-drift from tick/spread/equity noise during 8-15s LLM latency,
 		// provided available margin and risk/exposure ceilings (+5% tolerance) remain satisfied.
@@ -202,13 +214,16 @@ async function currentEntry(
 		const orderRisk =
 			orderNotional *
 			(Math.abs(effectiveEntry - q.stop) / effectiveEntry + liveCostBps / 10000);
-		const microDriftOk =
-			orderQty <= updated.quantity * 1.05 &&
-			orderNotional <= updated.margins.available * updated.leverage * 0.98 &&
-			orderNotional <= updated.margins.gross * updated.leverage * 1.05 &&
-			orderNotional <= updated.margins.side * updated.leverage * 1.05 &&
-			orderRisk <= updated.approved * 1.05;
-		if (!microDriftOk) throw Error("budget_changed");
+		const checks: BudgetFailure[] = [
+			{ check:"quantity", actual:orderQty, ceiling:updated.quantity * 1.05 },
+			{ check:"available", actual:orderNotional, ceiling:updated.margins.available * updated.leverage * 0.98 },
+			{ check:"gross", actual:orderNotional, ceiling:updated.margins.gross * updated.leverage * 1.05 },
+			{ check:"side", actual:orderNotional, ceiling:updated.margins.side * updated.leverage * 1.05 },
+			{ check:"risk", actual:orderRisk, ceiling:updated.approved * 1.05 },
+		];
+		// Preserve the original <= checks, including rejection of non-finite comparisons.
+		const failures = checks.filter(c => !(c.actual <= c.ceiling));
+		if (failures.length) rejectBudget(failures);
 	}
 	return assertQuoteFresh;
 }
@@ -278,6 +293,7 @@ export async function executePortfolio(
 		);
 		const id = await reserveEntry(db, s, v);
 		let quoteRejection: import("./executionDiagnostics").QuoteRejection | undefined;
+		let budgetRejection: BudgetRejection | undefined;
 		let sent = false,
 			denial = "entry_denied";
 		const before = async (stage: "quote" | "leverage") => {
@@ -321,7 +337,8 @@ export async function executePortfolio(
 									price > candidate.range[1]
 								)
 									throw Error("request_changed");
-								const assertQuoteFresh = await currentEntry(db, client, s, v, id, intent, risk(), price, Math.abs(size));
+								const assertQuoteFresh = await currentEntry(db, client, s, v, id, intent, risk(), price, Math.abs(size),
+									evidence => { budgetRejection = evidence; });
 								const authorize = await finalCheck();
 								await check(true);
 								if (maker) {
@@ -424,11 +441,17 @@ export async function executePortfolio(
 				const active = order.status === "open";
 				if (order.status === "uncertain" || order.status === "preparing")
 					return result(false, "receipt_pending");
+				if (order.status === "failed" && denial === "budget_changed" && budgetRejection) {
+					const recorded = await recordRestingBudgetRejection(db, s.environment, s.snapshotId, id, budgetRejection)
+						.catch(() => false);
+					if (!recorded) logger.warn("组合挂单预算复核明细未写入，保留原始失败回执");
+				}
 				return { ...result(active, active ? "portfolio_resting" : denial), openedPosition:false };
 			}
 		}
 		const rejectionReceipt = !sent && !maker && denial === "portfolio_quote" && quoteRejection
-			? { quoteRejection: { ...quoteRejection, symbol: q.symbol } } : undefined;
+			? { quoteRejection: { ...quoteRejection, symbol: q.symbol } }
+			: !sent && !maker && denial === "budget_changed" && budgetRejection ? { budgetRejection } : undefined;
 		if (await finishReservation(db, id, ["reserved"], "released", denial, rejectionReceipt))
 			return result(false, denial);
 		if (

@@ -4,11 +4,16 @@ import { validateResearchFunding } from "./researchFunding";
 
 type Reader=Pick<Client,"execute">;
 const hash=(v:unknown)=>createHash("sha256").update(JSON.stringify(v)).digest("hex");
+const ageError="paper_funding_config: 资金费覆盖时效必须为 1 至 120 秒";
+export function paperFundingMaxAgeMs(message=ageError) {
+  const seconds=Number(process.env.QUANT_PAPER_FUNDING_MAX_AGE_SECONDS??120);
+  if(!Number.isSafeInteger(seconds)||seconds<1||seconds>120)throw new Error(message);
+  return seconds*1000;
+}
 /** Must run in a caller-owned snapshot/transaction when used as a commit fence. */
 export async function assertPaperFundingCoverage(db:Reader,source:string,now=Date.now()) {
-  const seconds=Number(process.env.QUANT_PAPER_FUNDING_MAX_AGE_SECONDS??120);
-  if(!Number.isSafeInteger(seconds)||seconds<1||seconds>120||!Number.isSafeInteger(now)||now<=0)
-    throw new Error("paper_funding_config: 资金费覆盖时效必须为 1 至 120 秒");
+  const seconds=paperFundingMaxAgeMs()/1000;
+  if(!Number.isSafeInteger(now)||now<=0)throw new Error(ageError);
   const start=Math.floor((now+28800000)/86400000)*86400000-28800000;
   const rows=(await db.execute({sql:`SELECT p.*,e.payload AS entry_payload,s.observed_at,
     CASE WHEN p.status='closed' THEN a.through ELSE f.through END AS funding_through,

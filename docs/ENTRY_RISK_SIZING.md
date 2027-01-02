@@ -39,6 +39,12 @@
 
 OKX 的普通挂单和算法挂单列表共用独立的只读限流，每两秒最多启动 16 次请求。入场复核仍逐类读取完整分页，以新鲜结果确认挂单风险。
 
+## 组合 AI 下单前复核
+
+组合 IOC 或 GTX 在最终复核时触发 `budget_changed`，动作回执会保留 `budgetRejection`。重新定仓失败时记录具体原因。定仓成功但原数量过大时，记录本次请求量、复核可下量、最后收紧定仓的限制、逐项超限值和上限，同时保留一档盘口容量与价差。数量按合约原单位，名义敞口和风险按 USDT，价差按基点。
+
+只有与单一授权匹配、预留已释放且没有委托或成交迹象的拒单才归为预算拦截。混合回执、未确认状态及缺乏证据的历史失败仍需核对。此记录不改变预算、容差、订单重试和保护逻辑。
+
 ## 离线验证
 
 运行 `npm run test:safety`，或按[套件清单](../scripts/safety-suites.mjs)查看独立测试。定仓计算见 [entryRiskSizing.test.ts](../tests/system/entryRiskSizing.test.ts)，组合预算与执行见 [aiPortfolioExecution.test.ts](../tests/system/aiPortfolioExecution.test.ts)。实际成交需要另外在测试网验证。

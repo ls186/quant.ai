@@ -1,8 +1,9 @@
 import type { Client, Row } from "@libsql/client";
 import { createHash } from "node:crypto";
 import { assertMarkPriceObservation,type MarkPriceObservation } from "../services/markPriceObservation";
-import { replayExitObservations } from "./exitObservationReplay";
-import { auditPaperFundingAtObservation } from "./paperExitFundingAudit";
+import { exitHistory, readPaperExits } from "./paperReplay";
+import { auditVerifiedPaperFunding } from "./paperExitFundingAudit";
+import { paperFundingMaxAgeMs } from "./paperFundingGuard";
 
 export const paperAccountHash=(value:unknown)=>createHash("sha256").update(JSON.stringify(value)).digest("hex");
 export type PaperAccountValuationInput={source:string;initialEquity:number;observedAt:number;marks:MarkPriceObservation[]};
@@ -19,7 +20,6 @@ type VerifiedHistory = Readonly<{
 // mark prices, account totals, or objects returned to a caller. All inputs are re-read in its snapshot.
 const closedHistories = new Map<string, VerifiedHistory>();
 const MAX_POSITIONS = 10000;
-const MAX_EVENTS = 100000;
 
 function closedHistoryKey(source: string, p: Row, events: Row[], saved: Row, cash: Row[]) {
   const hash = createHash("sha256");
@@ -44,47 +44,33 @@ function closedHistoryKey(source: string, p: Row, events: Row[], saved: Row, cas
   return hash.digest("hex");
 }
 
-function verifyHistory(source: string, p: Row, events: Row[], saved: Row, cash: Row[], now: number): VerifiedHistory {
+function verifyHistory(source: string, p: Row, evidence: Awaited<ReturnType<typeof readPaperExits>>, saved: Row, cash: Row[], now: number): VerifiedHistory {
   const open = p.status === "open", through = Number(saved.through);
   // A verified closed sequence is strictly chronological and ends at closed_at.
   // The caller checks closed_at <= now and the exact funding cutoff before every lookup.
-  const key = p.status === "closed" ? closedHistoryKey(source, p, events, saved, cash) : undefined;
+  const key = p.status === "closed" && evidence.rows ? closedHistoryKey(source, p, evidence.rows, saved, cash) : undefined;
   const cached = key && closedHistories.get(key);
   if (cached) return cached;
 
-  // Decoded rows are private to this call. Both the exit reducer and the funding audit accept decoded evidence.
-  const decoded = events.map(row => {
-    try {
-      const payload = JSON.parse(String(row.payload));
-      if (!payload?.event || !payload.quote) throw new Error();
-      return {position_id: row.position_id, revision: row.revision, observed_at: row.observed_at, payload};
-    } catch {
-      throw new Error("纸面账户退出或盈亏证据不完整");
-    }
-  });
-  const first = decoded[0].payload, last = decoded.at(-1)!.payload;
-  const remaining = last.settlement?.remaining ?? last.event.quantity;
-  if ((open ? remaining : first.event.quantity) !== Number(p.quantity) ||
-    decoded.some(({payload: {event, quote}}) => event.positionId !== p.id || event.entry !== Number(p.entry) ||
-      event.openedAt !== Number(p.opened_at) || event.side !== p.side || event.observedAt > now || quote.feeBps !== Number(p.fee_bps)) ||
-    (!open && Number(p.closed_at) !== last.event.observedAt)) throw new Error("纸面账户持仓与退出序列不一致");
-
-  // Funding replays and verifies the full sequence when its cutoff is the last observation.
-  // With a shorter open-position prefix, independently replay the complete ledger including the uncovered tail.
-  const prefix = open ? decoded.filter(r => Number(r.observed_at) <= through) : decoded;
-  const tail = prefix.at(-1)?.payload;
-  if (!tail || tail.event.observedAt !== through) throw new Error("纸面账户资金费截点缺少退出观察");
-  const full = prefix.length === decoded.length ? undefined : replayExitObservations(decoded, MAX_EVENTS);
-  if (full && (!full.verified || full.positions !== 1 || full.closedPositions !== 0))
-    throw new Error("纸面账户退出或盈亏证据不完整");
-  const funding = auditPaperFundingAtObservation({
+  const {full,prefixes} = evidence.history ?? exitHistory(evidence.rows,[through]);
+  const {remaining} = full;
+  // The replay enforces strict chronological order and constant entry basis.
+  // Recheck the current position and both clocks even on an unchanged prefix.
+  if ((open ? remaining : full.quantity) !== Number(p.quantity) || full.id !== p.id ||
+    full.entry !== Number(p.entry) || full.openedAt !== Number(p.opened_at) || full.side !== p.side ||
+    full.at > now || full.feeBps !== Number(p.fee_bps) || (!open && Number(p.closed_at) !== full.at))
+    throw new Error("纸面账户持仓与退出序列不一致");
+  const prefix=prefixes.get(through);
+  if (!prefix) throw new Error("纸面账户资金费截点缺少退出观察");
+  if (open && full.replay.closedPositions !== 0) throw new Error("纸面账户退出或盈亏证据不完整");
+  const funding = auditVerifiedPaperFunding({
     id: p.id, symbol: p.symbol, side: p.side, status: p.status, entry: p.entry, entry_payload: p.entry_payload,
     opened_at: p.opened_at, closed_at: p.closed_at,
-    quantity: open ? tail.settlement?.remaining ?? tail.event.quantity : p.quantity,
-    pnl: open ? prefix.reduce((sum, r) => sum + (r.payload.settlement?.pnl ?? 0), 0) : p.pnl,
-  }, prefix, JSON.parse(String(saved.snapshot)), MAX_EVENTS);
-  const realizedPnl = full ? full.netPnl : funding.originalPnl;
-  const exitDigest = full ? full.evidenceDigest : funding.exitEvidenceDigest;
+    quantity: open ? prefix.remaining : p.quantity,
+    pnl: open ? prefix.replay.netPnl : p.pnl,
+  }, prefix, JSON.parse(String(saved.snapshot)), true);
+  const realizedPnl = full.replay.netPnl;
+  const exitDigest = full.replay.evidenceDigest;
   if (realizedPnl !== Number(p.pnl ?? 0) || !exitDigest) throw new Error("纸面账户退出或盈亏证据不完整");
 
   const proof = JSON.parse(String(saved.payload));
@@ -109,12 +95,12 @@ function verifyHistory(source: string, p: Row, events: Row[], saved: Row, cash: 
  * Caller owns one DB snapshot. The observation clock bounds the ledger, including every exit event.
  * A later admission clock only tightens mark/funding freshness. It cannot admit future observations.
  */
-export async function valuePaperAccount(db:Pick<Client,"execute">,input:PaperAccountValuationInput,validAt=input.observedAt) {
+export async function valuePaperAccount(db:Pick<Client,"execute">,input:PaperAccountValuationInput,
+  validAt=input.observedAt,purpose:"audit"|"commit"|"admission"="audit") {
   const {source,initialEquity,observedAt:now}=input;
-  const maxFundingAge=Number(process.env.QUANT_PAPER_FUNDING_MAX_AGE_SECONDS??120)*1000;
+  const maxFundingAge=paperFundingMaxAgeMs("纸面账户身份、初始资金、时钟或资金费时效无效");
   if(!/^(binance|okx|gate):(live|testnet)$/.test(source)||!Number.isFinite(initialEquity)||initialEquity<=0||
-    !Number.isSafeInteger(now)||now<=0||!Number.isSafeInteger(validAt)||validAt<now||
-    !Number.isSafeInteger(maxFundingAge/1000)||maxFundingAge<1000||maxFundingAge>120000)
+    !Number.isSafeInteger(now)||now<=0||!Number.isSafeInteger(validAt)||validAt<now)
     throw new Error("纸面账户身份、初始资金、时钟或资金费时效无效");
   const marks=new Map<string,MarkPriceObservation>();
   for(const mark of input.marks) {
@@ -151,11 +137,6 @@ export async function valuePaperAccount(db:Pick<Client,"execute">,input:PaperAcc
       !Number.isSafeInteger(opened)||opened<=0||opened>now||
       ![price,quantity,margin].every(n=>Number.isFinite(n)&&n>0)||!Number.isFinite(feeBps)||feeBps<0||
       (!open&&(!Number.isSafeInteger(Number(p.closed_at))||Number(p.closed_at)>now)))throw new Error("纸面账户持仓基础无效");
-    const events=(await db.execute({sql:"SELECT * FROM quant_paper_exit_observations WHERE position_id=? ORDER BY revision LIMIT 100001",args:[p.id]})).rows;
-    observationsRead+=events.length;
-    if(observationsRead>1000000)throw new Error("纸面账户事件总量超出读取上限");
-    if(!events.length)throw new Error("纸面账户退出或盈亏证据不完整");
-    if(events.length>MAX_EVENTS)throw new Error("退出回放超出明确读取上限");
     const saved=(await db.execute({sql:open?
       "SELECT through,payload,snapshot FROM quant_paper_funding_coverage WHERE position_id=? ORDER BY through DESC LIMIT 1":
       "SELECT source,through,payload,snapshot FROM quant_paper_funding_audits WHERE position_id=?",args:[p.id]})).rows[0];
@@ -166,7 +147,10 @@ export async function valuePaperAccount(db:Pick<Client,"execute">,input:PaperAcc
       throw new Error("纸面账户资金费证明过期或时间不一致");
     const cash=(await db.execute({sql:"SELECT timestamp,rate_type,amount,payload FROM quant_paper_funding_cash WHERE position_id=? ORDER BY timestamp,rate_type LIMIT 20001",args:[p.id]})).rows;
     if(cash.length>20000)throw new Error("纸面账户资金费现金账不一致");
-    const history=verifyHistory(source,p,events,saved,cash,now);
+    const evidence=await readPaperExits(db,String(p.id),[through],{purpose});
+    observationsRead+=evidence.count;
+    if(observationsRead>1000000)throw new Error("纸面账户事件总量超出读取上限");
+    const history=verifyHistory(source,p,evidence,saved,cash,now);
     const remaining=history.remaining;
     const mark=open?marks.get(`${p.symbol}_USDT`):undefined;
     if(open&&!mark)throw new Error("纸面账户未平仓缺少独立标记价");

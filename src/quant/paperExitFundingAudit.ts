@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
-import { replayExitObservations, type ExitObservationRow } from "./exitObservationReplay";
-import { fundingQuantityRange, validateFundingQuantityTimeline, type FundingQuantityLeg } from "./fundingQuantityTimeline";
+import type { ExitObservationRow } from "./exitObservationReplay";
+import { summarizePaperExits, type PaperExitSummary } from "./paperExitSequence";
+import { fundingQuantityRange, validateFundingQuantityTimeline } from "./fundingQuantityTimeline";
 import { validateResearchFunding, researchFundingCash, type ResearchFunding } from "./researchFunding";
 
 export type PaperFundingPosition={id:unknown;symbol:unknown;side:unknown;status:unknown;entry:unknown;quantity:unknown;
@@ -8,21 +9,18 @@ export type PaperFundingPosition={id:unknown;symbol:unknown;side:unknown;status:
 
 /** Read-only closed-position cost audit; original trade P&L is never rewritten. */
 export function auditPaperExitFunding(position:PaperFundingPosition,rows:ExitObservationRow[],value:ResearchFunding,maximumRows=20000) {
-  return auditFunding(position,rows,value,maximumRows,false);
+  return auditVerifiedPaperFunding(position,summarizePaperExits(rows,maximumRows).full,value,false);
 }
 export function auditPaperFundingAtObservation(position:PaperFundingPosition,rows:ExitObservationRow[],value:ResearchFunding,maximumRows=20000) {
-  return auditFunding(position,rows,value,maximumRows,true);
+  return auditVerifiedPaperFunding(position,summarizePaperExits(rows,maximumRows).full,value,true);
 }
-function auditFunding(position:PaperFundingPosition,rows:ExitObservationRow[],value:ResearchFunding,maximumRows:number,allowOpen:boolean) {
+/** Internal cost calculation. Writers obtain evidence only from a replay of the current ledger. */
+export function auditVerifiedPaperFunding(position:PaperFundingPosition,summary:PaperExitSummary,value:ResearchFunding,allowOpen:boolean) {
   const open=allowOpen&&position.status==="open";
-  const replay=replayExitObservations(rows,maximumRows);
+  const {replay,remaining,quantity,legs}=summary;
   if(!replay.verified||replay.positions!==1||replay.closedPositions!==(open?0:1)||(!open&&position.status!=="closed"))
     throw new Error("纸面资金费需要完整可重放的已结清持仓");
-  const id=String(position.id),entryTime=Number(position.opened_at),exitTime=open?Number(rows.at(-1)!.observed_at):Number(position.closed_at);
-  const original=typeof rows[0].payload==="string"?JSON.parse(rows[0].payload):rows[0].payload as any;
-  const lastPayload=rows.at(-1)!.payload;
-  const last=typeof lastPayload==="string"?JSON.parse(lastPayload):lastPayload as any;
-  const quantity=original.event.quantity,remaining=last.settlement?.remaining??last.event.quantity;
+  const id=String(position.id),entryTime=Number(position.opened_at),exitTime=open?summary.at:Number(position.closed_at);
   const payload=typeof position.entry_payload==="string"?JSON.parse(position.entry_payload):position.entry_payload as any;
   const source=payload?.simulation?.source;
   if(!source||!['long','short'].includes(String(position.side))||(!open&&position.pnl===null)||!Number.isFinite(Number(position.pnl)))
@@ -30,13 +28,8 @@ function auditFunding(position:PaperFundingPosition,rows:ExitObservationRow[],va
   const funding=validateResearchFunding(value,entryTime,exitTime);
   if(funding.source!==source||funding.contract!==`${position.symbol}_USDT`)
     throw new Error("纸面资金费来源或合约不匹配");
-  const legs:FundingQuantityLeg[]=[];
-  for(const row of rows) {
-    const p=typeof row.payload==="string"?JSON.parse(row.payload):row.payload as any;
-    if(row.position_id!==id||p.event.openedAt!==entryTime||p.event.entry!==Number(position.entry)||p.event.side!==position.side)
-      throw new Error("纸面资金费持仓身份与事件不匹配");
-    if(p.settlement)legs.push({at:p.event.observedAt,quantity:p.settlement.quantity,lastHeldAt:p.before.lastObservedAt||entryTime});
-  }
+  if(summary.id!==id||summary.openedAt!==entryTime||summary.entry!==Number(position.entry)||summary.side!==position.side)
+    throw new Error("纸面资金费持仓身份与事件不匹配");
   if((open?remaining:quantity)!==Number(position.quantity)||replay.netPnl!==Number(position.pnl))throw new Error("纸面资金费原始数量或盈亏不匹配");
   const timeline={entryTime,exitTime,quantity,quantityLegs:legs,...(open?{remainingQuantity:remaining}:{})};
   validateFundingQuantityTimeline(timeline);
