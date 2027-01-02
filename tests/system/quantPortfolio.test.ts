@@ -28,7 +28,7 @@ async function main(){
   assert.deepEqual(rankQuantCandidates(signals.slice().reverse(),c),rankQuantCandidates(signals,c),"List ordering cannot choose winners");
   const {quantDb:db,initQuantStorage}=await import("../../src/quant/storage");
   await db.execute("CREATE TABLE IF NOT EXISTS system_config(key TEXT PRIMARY KEY,value TEXT,updated_at TEXT)");
-  const synthetic = ["AAA","ZZZ","CCC","THIN"];
+  const synthetic = ["AAA","ZZZ","CCC","THIN","DYN","LARGE","DEEP","AUTO"];
   process.env.TRADING_SYMBOLS = synthetic.join(",");
   const { BinanceClient } = await import("../../src/services/binanceClient");
   BinanceClient.prototype.getAllContracts = async () => synthetic.map(base => ({
@@ -93,16 +93,19 @@ async function main(){
   const depthRequests:number[]=[];
   globalThis.fetch=async input=>{
     const url=new URL(String(input));
-    if(url.pathname.endsWith("/exchangeInfo"))return new Response(JSON.stringify(fixtureBinanceContracts(["AAAUSDT","ZZZUSDT","CCCUSDT","THINUSDT"])));
+    if(url.pathname.endsWith("/exchangeInfo"))return new Response(JSON.stringify(fixtureBinanceContracts(synthetic.map(symbol=>symbol+"USDT"))));
     if(url.pathname.endsWith("/premiumIndex")) {
       const symbol=url.searchParams.get("symbol")||"";
       return new Response(JSON.stringify({symbol,markPrice:symbol.startsWith("ZZZ")?"101":"100.5",time:Date.now()}));
     }
     assert(url.pathname.endsWith("/depth"),url.pathname);const symbol=url.searchParams.get("symbol")||"";
     order.push(`book:${symbol}`);const price=symbol.startsWith("ZZZ")?101:100.5;
+    if(symbol==="AUTOUSDT"||symbol==="DYNUSDT"||symbol==="LARGEUSDT")
+      return new Response(JSON.stringify({bids:[[String(price-0.001),"400"]],asks:[[String(price+0.001),"400"]]}));
     if(expandBook){
+      const size=symbol==="DEEPUSDT"?"20":"40";
       const depth=Number(url.searchParams.get("limit"));depthRequests.push(depth);
-      return new Response(JSON.stringify({bids:Array.from({length:depth},(_,i)=>[String(price-0.001-i*0.0001),"40"]),asks:Array.from({length:depth},(_,i)=>[String(price+0.001+i*0.0001),"40"])}));
+      return new Response(JSON.stringify({bids:Array.from({length:depth},(_,i)=>[String(price-0.001-i*0.0001),size]),asks:Array.from({length:depth},(_,i)=>[String(price+0.001+i*0.0001),size])}));
     }
     return new Response(JSON.stringify({bids:[[String(price-0.001),thinBook?"0.1":"2000"]],asks:[[String(price+0.001),thinBook?"0.1":"2000"]]}));
   };
@@ -149,6 +152,55 @@ async function main(){
   assert.equal((await db.execute("SELECT status FROM quant_events WHERE symbol='CCC' AND id LIKE 'signal:%'")).rows[0].status,"opened","Runtime entry uses the full available liquidity instead of rejecting at 20 levels");
   const expanded=JSON.parse(String((await db.execute("SELECT payload FROM quant_events WHERE symbol='CCC' AND id LIKE 'signal:%'")).rows[0].payload));
   assert.equal(expanded.book.sampling.requestedDepth,100);assert(expanded.book.executionDepthUsdt>=expanded.config.minDepthUsdt);
+  // The ranking pass cannot know the allocated notional. Only the final paper check
+  // may enforce a threshold above the dynamic minimum, after step-size rounding.
+  const {setRuntimeConfigOverrides,clearRuntimeConfigOverrides}=await import("../../src/utils/runtimeConfig");
+  setRuntimeConfigOverrides({QUANT_PAPER_DYNAMIC_DEPTH_FLOOR:true});
+  process.env.QUANT_CANDIDATE_EXECUTION_MODE="enforce";
+  const dynamicConfig={...runtimeConfig,marginUsdt:1000,maxTotalMarginUsdt:1000,maxSideNotionalUsdt:1200,
+    maxPortfolioLossUsdt:30,maxCorrelatedLossUsdt:30,maxDailyLossUsdt:30};
+  async function candidate(symbol:string, maxTradeLossUsdt:number) {
+    // Let the real market-data limiter replenish between synthetic scans in this same 15m bar.
+    clock += 5_000;
+    await db.execute("DELETE FROM quant_paper_positions");
+    await saveQuantConfig({...dynamicConfig,maxTradeLossUsdt});
+    depthRequests.length=0;
+    await runMultiQuant([{symbol:symbol+"_USDT"}]);
+    const row=(await db.execute({sql:"SELECT status,reason,payload FROM quant_events WHERE symbol=? AND id LIKE 'signal:%'", args:[symbol]})).rows[0];
+    assert.ok(row, "expected paper decision for "+symbol);
+    return {status:row.status,reason:String(row.reason),...JSON.parse(String(row.payload))};
+  }
+  try {
+    expandBook=false;
+    thinBook=false;
+    const small=await candidate("DYN",2);
+    assert.equal(small.status,"opened",small.reason);
+    assert(small.simulation.notional < 600 && small.book.executionDepthUsdt < 100_000);
+    assert.equal(small.book.minDepthUsdt,30_000);
+    assert.equal(small.portfolio.ranking.executionAssessment.allowed,true);
+    process.env.QUANT_AUTO_LOWER_LEVERAGE="true";
+    process.env.QUANT_ENTRY_COMPATIBILITY_MODE="reject";
+    const lowered=await candidate("AUTO",2);
+    assert.equal(lowered.status,"opened",lowered.reason);
+    assert(lowered.leverageSelection.selectedLeverage <= dynamicConfig.leverage);
+    assert.equal(lowered.book.minDepthUsdt,30_000);
+    delete process.env.QUANT_AUTO_LOWER_LEVERAGE;
+    delete process.env.QUANT_ENTRY_COMPATIBILITY_MODE;
+    const large=await candidate("LARGE",20);
+    assert.equal(large.status,"blocked");
+    assert.match(large.reason,/10bps 深度/);
+    assert.equal(large.book.minDepthUsdt,Math.ceil(large.simulation.notional * 50));
+    assert(large.book.minDepthUsdt > large.book.executionDepthUsdt);
+    assert.equal((await db.execute("SELECT COUNT(*) AS n FROM quant_paper_positions")).rows[0].n,0);
+    expandBook=true;
+    const expandedDynamic=await candidate("DEEP",20);
+    assert.equal(expandedDynamic.status,"opened",expandedDynamic.reason);
+    assert.equal(expandedDynamic.book.minDepthUsdt,Math.ceil(expandedDynamic.simulation.notional * 50));
+    assert.deepEqual(depthRequests,[20,20,100],"expand only the final book if the actual order needs it");
+  } finally {
+    clearRuntimeConfigOverrides(["QUANT_PAPER_DYNAMIC_DEPTH_FLOOR"]);
+    delete process.env.QUANT_CANDIDATE_EXECUTION_MODE;
+  }
   db.close();console.log("PASS portfolio allocation, contract exposure, daily cash budget, common ranking, cancelled batch and depth evidence");
 }
 main().finally(()=>{Date.now = wallClock;}).then(()=>process.exit(0)).catch(error=>{console.error(error);process.exit(1);});

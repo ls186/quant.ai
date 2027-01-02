@@ -9,6 +9,9 @@ import { defaults } from "../../src/portfolio/policy";
 import { buildPortfolioSnapshot, type SnapshotInput } from "../../src/portfolio/snapshot";
 import { adjudicate, baseline, portfolioPrompt } from "../../src/portfolio/planner";
 import { evaluatePortfolio } from "../../src/portfolio/runtime";
+import { dueReview } from "../../src/portfolio/review";
+import { signalBatch } from "../../src/scanner/portfolioSignals";
+import { positionFingerprint } from "../../src/services/decisionDispatch";
 import { repriceXsecPassiveRetry } from "../../src/services/xsecExecution";
 import { effectiveQuantMinDepthUsdt } from "../../src/quant/entryGuard";
 
@@ -57,8 +60,11 @@ function baseSnapshotInput(overrides: Partial<SnapshotInput> = {}): SnapshotInpu
     asOf: now,
     policy: { ...defaults, mode: "execute" },
     account: {
+      basis: "exchange_equity",
       asOf: now,
       equity: 500,
+      wallet: 500,
+      dailyLoss: 0,
       available: 420,
       blocked: false,
       warn: false,
@@ -207,6 +213,130 @@ async function testPortfolioMomentumDecayGuard() {
   assert.equal(dustH.exitEvidence, "intact", "dust position still preserves weakening churn guard");
   assert.equal(dustH.profitControls?.canDecayReduce, undefined, "dust position still disallows partial reduce");
   assert.equal(dustH.profitControls?.canDecayClose, true, "dust weakening underwater position unlocks full decay close");
+
+  // Expiry/funding are separate pre-existing causes of weakening even before hour four.
+  const small = dustSnap.holdings[0];
+  const expired = await buildPortfolioSnapshot(baseSnapshotInput({
+    holdings: [{ ...baseSnapshotInput().holdings[0], mark: small.mark, notional: 16,
+      openedAtMs: now - 3 * hour, thesis: { ...small.thesis!, expires: now - 60_000 } }],
+  }));
+  assert.equal(expired.holdings[0].profitControls?.canDecayClose, true, "early thesis expiry keeps the small-position exit");
+  const impossibleOpen = await buildPortfolioSnapshot(baseSnapshotInput({
+    holdings: [{ ...baseSnapshotInput().holdings[0], mark: small.mark, notional: 16,
+      openedAtMs: now + hour, thesis: { ...small.thesis!, expires: now - 60_000 } }],
+  }));
+  assert.equal(impossibleOpen.holdings[0].profitControls?.canDecayClose, undefined, "a future open time cannot authorize a decay exit");
+  const invalidSize = await buildPortfolioSnapshot(baseSnapshotInput({
+    holdings: [{...baseSnapshotInput().holdings[0], notional: 0, mark: small.mark, openedAtMs: now - 5 * hour}],
+  }));
+  assert.equal(invalidSize.holdings[0].profitControls?.canDecayClose, undefined, "an unknown size is not a dust balance");
+
+  // Cooldown alone must never turn a quarter reduction into permission to close the remainder.
+  for (const side of ["long", "short"] as const) {
+    const sign = side === "long" ? 1 : -1;
+    const mark = 100 - 1.2 * sign;
+    const closes = Array.from({ length: 80 }, (_, i) => i < 75 ? 100 : 100 - sign * (i - 74) * 0.24);
+    const base = baseSnapshotInput();
+    const position = base.holdings[0];
+    const stop = 100 - 3 * sign;
+    for (const [label, age, reduced] of [
+      ["ordinary", 5, false], ["in cooldown", 5, true], ["missing open time", null, false],
+    ] as const) {
+      const s = await buildPortfolioSnapshot({
+        ...base,
+        markets: [...base.markets.slice(0, 2), makeMarket("SOL", closes, 0.5)],
+        holdings: [{
+          ...position, side, mark, quantity: 0.75, notional: mark * 0.75, risk: 2.25, stop,
+          thesis: { ...position.thesis!, invalidAt: stop },
+          openedAtMs: age === null ? null : now - age * hour,
+          lastReduceAtMs: reduced ? now - 60_000 : null,
+        }],
+      });
+      const held = s.holdings[0];
+      assert.throws(() => adjudicate(s, {
+        ...baseline(s),
+        reviews: [{ positionUid: held.uid, action: "close", thesis: held.exitEvidence, evidenceIds: [held.evidenceId] }],
+      }, now), /exit_evidence/, side + " " + label);
+      if (age === null) assert.equal(held.profitControls?.momentumDecay, undefined);
+    }
+  }
+}
+
+async function testSkippedHoldReview(trigger: "periodic" | "event") {
+  const dir = mkdtempSync(join(tmpdir(), "portfolio-skip-"));
+  const db = createClient({ url: "file:" + join(dir, "test.db").replaceAll("\\", "/") });
+  try {
+    await db.executeMultiple(CREATE_TABLES_SQL);
+    await bootstrapSchema(db);
+    const base = baseSnapshotInput();
+    const holding = base.holdings[0];
+    const opened = now - 2 * hour;
+    await db.execute({
+      sql: `INSERT INTO positions(position_uid,symbol,side,quantity,entry_price,current_price,liquidation_price,
+        unrealized_pnl,leverage,entry_order_id,opened_at,source,opened_strategy,stop_loss)
+        VALUES(?, 'SOL','long',0.7,100,100.3,70,0.21,3,'open-sol',?,'llm','portfolio',97)`,
+      args: [holding.uid, new Date(opened).toISOString()],
+    });
+    const fingerprint = positionFingerprint((await db.execute("SELECT * FROM positions")).rows[0]);
+    const skip = async (at: number) => {
+      const flat = Array.from({length: 80}, () => 100);
+      const snap = await buildPortfolioSnapshot({
+        ...base, asOf: at, cycle: String(at), policy: { ...base.policy, trigger },
+        account: { ...base.account, asOf: at },
+        allowed: ["BTC", "ETH", "SOL"],
+        holdings: [{ ...holding, mark: 100.3, fingerprint, openedAtMs: opened }],
+        markets: ["BTC", "ETH", "SOL"].map(symbol => {
+          const market = makeMarket(symbol, flat);
+          return { ...market, observedAt: at - 1000,
+            hourly: market.hourly.map(bar => ({ ...bar, t: bar.t + Math.floor((at - now) / hour) * hour })) };
+        }),
+        ...(trigger === "event" && { signalBatch: signalBatch.parse({closedAt: at, signals: [{
+          signalId: "sol-new", timestamp: at, symbol: "SOL", side: "short", score: 80, grade: "A", originalGrade: "A",
+          triggerPrice: 100, filters: [], readOnly: false,
+        }]}) }),
+      });
+      const outcome = await evaluatePortfolio(db, snap, {
+        now: () => at, assertCurrent: async () => {},
+        complete: async () => assert.fail("a skipped cycle cannot refresh model coverage"),
+        execute: async () => assert.fail("cannot execute a skipped cycle"),
+      });
+      assert.equal(outcome.reasonCode, "no_actionable_review");
+    };
+    const covered = (at: number) => db.execute({
+      sql: "INSERT OR REPLACE INTO system_config(key,value,updated_at) VALUES(?,?,?)",
+      args: ["decision-coverage:" + holding.uid, JSON.stringify({at, fingerprint, environment: base.environment}), new Date(at).toISOString()],
+    });
+    const due = (at: number, gap = 60) => dueReview(db, {
+      getOrderBook: async () => assert.fail("a HOLD wakeup must never revive an entry wait"),
+    }, base.environment, base.epoch, at, gap, 10);
+
+    await covered(now);
+    await skip(now);
+    assert.equal(await due(now + hour - 1), null);
+    await skip(now + hour - 15_000);
+    assert.equal(await due(now + hour, 0), null);
+    const results = await Promise.all([due(now + hour), due(now + hour)]);
+    assert.deepEqual(results.filter(Boolean), [{focusSymbols: ["SOL"]}], trigger + " must wake exactly once, without old signals");
+    await skip(now + hour + 10_000);
+    assert.equal(await due(now + hour + 30_000), null, "new skips cannot repeat a wakeup during dispatch cooldown");
+    await covered(now + hour + 40_000);
+    assert.equal(await due(now + 2 * hour), null, "a completed review refreshes coverage");
+    assert.deepEqual(await due(now + 2 * hour + 40_000), {focusSymbols: ["SOL"]});
+    await db.execute("UPDATE positions SET symbol='SOL_USDT'");
+    assert.deepEqual(await due(now + 3 * hour), {focusSymbols: ["SOL"]}, "normalize ledger symbols like portfolio capture");
+    await db.execute({sql:"UPDATE positions SET intent_note=?",args:[JSON.stringify({manualProtection:{pauseAutoManage:true}})]});
+    assert.equal(await due(now + 4 * hour), null, "manual protection paused automatic management");
+    await db.execute("DELETE FROM system_config WHERE key LIKE 'decision-coverage:%'");
+    await db.execute({sql:"UPDATE positions SET intent_note=NULL,opened_at=?",args:[new Date(now+4*hour).toISOString()]});
+    assert.equal(await due(now + 5 * hour - 1), null, "without coverage, wait one gap after opening");
+    assert.deepEqual(await due(now + 5 * hour), {focusSymbols:["SOL"]});
+    await db.execute("UPDATE positions SET quantity=0");
+    assert.equal(await due(now + 6 * hour), null, "closed positions are never reactivated");
+    await db.execute("UPDATE positions SET quantity=0.7,position_uid='different-sol'");
+    assert.equal(await due(now + 6 * hour), null, "a new holding of the same symbol has no inherited permissions");
+  } finally {
+    db.close();
+  }
 }
 
 async function testPortfolioRedundantHoldThrottling() {
@@ -332,6 +462,10 @@ function testXsecPassiveRetryRepricing() {
 function testPaperDynamicDepthFloor() {
   const paperCfg = { execution: "paper" as const, minDepthUsdt: 100_000, marginUsdt: 135, leverage: 2 };
   assert.equal(effectiveQuantMinDepthUsdt(paperCfg, false), 100_000, "disabled flag preserves exact minDepthUsdt");
+  assert.equal(effectiveQuantMinDepthUsdt(paperCfg, true, 725.123), 36_257, "use the rounded simulated order");
+  assert.equal(effectiveQuantMinDepthUsdt(paperCfg, true, Number.NaN), 100_000);
+  assert.equal(effectiveQuantMinDepthUsdt({...paperCfg, timeframe:"5m"}, true, 50), 100_000);
+  assert.equal(effectiveQuantMinDepthUsdt({...paperCfg, minDepthUsdt:15_000}, true, 50), 15_000);
   assert.equal(effectiveQuantMinDepthUsdt(paperCfg, true), 30_000, "small paper notional (270U) floors at 30,000 USDT");
   assert.equal(
     effectiveQuantMinDepthUsdt({ ...paperCfg, marginUsdt: 500, leverage: 2 }, true),
@@ -358,6 +492,8 @@ function testPaperDynamicDepthFloor() {
 async function main() {
   await testPortfolioMomentumDecayGuard();
   await testPortfolioRedundantHoldThrottling();
+  await testSkippedHoldReview("periodic");
+  await testSkippedHoldReview("event");
   testXsecPassiveRetryRepricing();
   testPaperDynamicDepthFloor();
   console.log("p1PortfolioXsecAndPaperDepth.test.ts PASS");

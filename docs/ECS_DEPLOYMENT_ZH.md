@@ -127,7 +127,20 @@ node scripts/deploy-ecs.mjs status
 node scripts/deploy-ecs.mjs rollback --release 这里替换为发布输出的ID --apply --restart
 ```
 
-备份位于 `.deploy/releases/<ID>/`。只允许回滚当前成功发布，按反向顺序逐次回退，防止混合多个版本。回滚也需要短暂停机及健康检查。工具不删除历史备份；在确认不再需要后，人工只清理对应的旧发布目录，不清理整个 `.deploy/`。剩余空间不足以容纳备份、变更文件及 128 MiB 余量时拒绝发布。
+备份位于 `.deploy/releases/<ID>/`。只允许回滚当前成功发布，按反向顺序逐次回退。回滚需要短暂停机及健康检查。常规发布不会清理历史备份。剩余空间不足以容纳备份、变更文件及 128 MiB 余量时拒绝发布。
+
+### 单独清理旧回滚文件
+
+先使用与发布相同的目标参数预览，核对 `removed_releases` 和 `freed_bytes`，确认无需再回退到这些版本之前才执行第二条命令。
+
+```sh
+node scripts/deploy-ecs.mjs prune --keep-releases 5
+node scripts/deploy-ecs.mjs prune --keep-releases 5 --apply
+```
+
+`--keep-releases` 仅用于 `prune`，允许 1 至 100，默认保留最近 5 次回滚。执行时在发布锁内重新检查当前版本链与备份清单。版本链断裂、循环、清单异常或发现未知文件时停止清理。清理只移除本工具在当前链上明确登记的旧备份文件，保留 `release.json`，将 `success` 更名为 `pruned`。回到这个版本后不能继续向前回滚。
+
+手工目录、`pre-*`、旧版未登记的备份和当前链之外的版本均由运维人员单独核对。已移除 `--keep-pre` 参数。请勿清空整个 `.deploy/`。
 
 ## 证书部署、续期与验证
 

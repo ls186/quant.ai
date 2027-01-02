@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
 import { createClient } from "@libsql/client";
-import { DEFAULT_QUANT_CONFIG, type QuantSignal } from "../../src/quant/strategies";
+import { DEFAULT_QUANT_CONFIG, type QuantConfig, type QuantSignal } from "../../src/quant/strategies";
 import { allocateQuantRisk } from "../../src/quant/portfolio";
+import { quantFilledStopRisk } from "../../src/quant/entryPlan";
+import { sizeQuantSimulation } from "../../src/quant/simulationExecution";
+import { alignShadowRisk } from "../../src/quant/shadowRiskAlignment";
+import { DEFAULT_ENTRY_SIZING, sizingFillRisk } from "../../src/services/entryRiskSizing";
 import { clampQuantAllocation, selectCompatibleLeverage } from "../../src/quant/leverageSelection";
 import { advanceExitEvent, initialExitEventState, type ExitEvent } from "../../src/quant/exitEventState";
 import { replayExitObservations } from "../../src/quant/exitObservationReplay";
@@ -33,6 +34,7 @@ const instrument = {
 
 async function testHighVolSingleHalvingAndClamp() {
   const base = applyPositionProfileToParams(getStrategyParams(getTradingStrategy()), "scalp");
+  assert.ok(base.monitoringConfig?.atr, "fixture requires a configured ATR profile");
   const effective = {
     ...base,
     stopLoss: { ...base.stopLoss, low: -2.0, mid: -2.0, high: -2.0 },
@@ -174,6 +176,100 @@ async function testHighVolSingleHalvingAndClamp() {
     },
   );
   assert.equal(rejected.config, null, "allocator violating base marginUsdt must be rejected");
+
+  // A later equity snapshot may fund a larger allocation, never a larger loss limit.
+  const signal = { ...highVolSignal, riskScale: 1, riskScaleReason: undefined };
+  const config = { ...baseConfig, leverage: 1 };
+  const fine = { ...instrument, orderSizeMin: 0.001, marketOrderSizeMin: 0.001, marketLotSize: 0.001, lotSize: 0.001 };
+  const sizingConfig = { ...DEFAULT_ENTRY_SIZING, enabled: true, costBps: 17 };
+  const allocate = (cfg: QuantConfig, entry: number, equity: number) =>
+    allocateQuantRisk(signal, cfg, [], entry, 1, 0, undefined, {config: sizingConfig, equity});
+  const choice = await selectCompatibleLeverage({
+    signal, config, entry: signal.entry, leverage: 1, softEnabled: true, resolution,
+    risk: {extremeRoiPercent: -3, maxHoldingHours: 1},
+  }, fine, async cfg => allocate(cfg, signal.entry, 500));
+  assert.ok(choice.config && choice.allocationConfig);
+  const initial = clampQuantAllocation(allocate(choice.allocationConfig, signal.entry, 500), choice.marginCap, choice.riskCap, 1);
+  const price = signal.entry * (1 + config.slippageBpsPerSide / 10_000);
+  const revised = allocate(choice.allocationConfig, price, 501);
+  const original = structuredClone(revised);
+  // Exchange execution has its own fresh sizing and fill checks. Its pre-order
+  // estimate must retain the same quantity when a later equity read increases.
+  for (const execution of ["testnet", "live"] as const) {
+    const estimate = clampQuantAllocation(revised, initial.margin, initial.riskBudget, 1, execution);
+    assert.equal(estimate.margin, Math.min(revised.margin, initial.margin), execution + " estimate unchanged");
+    assert.equal(estimate.riskBudget, initial.riskBudget);
+    assert.equal(estimate.sizing, revised.sizing, "exchange estimates keep the original evidence");
+  }
+  const approved = clampQuantAllocation(revised, initial.margin, initial.riskBudget, 1);
+  assert.equal(approved.riskBudget, 1);
+  assert.equal(approved.sizing?.approvedRiskUsdt, 1, "rounding must retain the original approval");
+  assert.equal(approved.sizing?.margin, approved.margin);
+  assert.equal(approved.sizing?.notional, approved.notional);
+  assert.equal(approved.sizing?.estimatedLoss, approved.risk);
+  assert(approved.risk <= 1 + 1e-10);
+  assert.notEqual(approved.sizing?.steps, revised.sizing?.steps);
+  assert.deepEqual(revised, original, "rechecks cannot mutate the source allocation");
+  const fill = sizeQuantSimulation(fine, price, approved.margin, 1);
+  assert.equal(fill.quantity, 1.568);
+  assert(quantFilledStopRisk(signal, config, price, fill.quantity) <= initial.riskBudget);
+  assert.equal(sizingFillRisk(approved.sizing!, fill.quantity, price), "");
+  assert(sizingFillRisk(approved.sizing!, fill.quantity + 0.001, price));
+  assert.equal(clampQuantAllocation(revised, initial.margin, 0, 1).margin, 0);
+  assert.equal(clampQuantAllocation(revised, revised.margin, 5, 1), revised);
+  const smaller = allocate(choice.allocationConfig, price, 490);
+  assert.equal(clampQuantAllocation(smaller, initial.margin, initial.riskBudget, 1).sizing?.approvedRiskUsdt, 0.98);
+
+  // The primary's fill is an absolute cap, not another base to multiply by riskScale.
+  const primary = sizeQuantSimulation(instrument, highVolSignal.entry, selected.marginCap, selected.config.leverage);
+  const environment = "binance:testnet:mock";
+  const receipt = { environment, signal: highVolSignal, result: {
+    success: true, orderId: "receipt", leverage: 1,
+    fillBudget: { status: "recorded", allowed: true, actualMarginUsdt: primary.margin,
+      budget: {leverage: 1}, fill: {quantity: primary.quantity, price: highVolSignal.entry} },
+  } };
+  const shadow = alignShadowRisk(highVolSignal, baseConfig, receipt, environment);
+  assert.equal(shadow.evidence.status, "primary_risk_capped");
+  assert.equal(shadow.config.leverage, 1);
+  assert.equal(shadow.config.marginUsdt, 135, "allocation starts from the unscaled base");
+  assert.equal(shadow.marginCap, primary.margin);
+  const shadowChoice = await selectCompatibleLeverage({
+    signal: highVolSignal, config: shadow.config, entry: highVolSignal.entry, leverage: 1,
+    marginCap: shadow.marginCap, softEnabled: true, resolution,
+    risk: {extremeRoiPercent: -3, maxHoldingHours: 1},
+  }, instrument, async cfg => allocateQuantRisk(highVolSignal, cfg, []));
+  assert.ok(shadowChoice.config && shadowChoice.allocationConfig);
+  assert.equal(shadowChoice.evidence.originalMarginLimit, primary.margin);
+  for (const [cfg, marginCap] of [[shadow.config, shadow.marginCap], [shadowChoice.allocationConfig, shadowChoice.marginCap]] as const) {
+    const simulated = clampQuantAllocation(allocateQuantRisk(highVolSignal, cfg, []), marginCap, 1.5, 1);
+    assert(Math.abs(simulated.margin - 67.275) < 1e-8);
+    assert.equal(simulated.margin, primary.margin);
+    const tighter = clampQuantAllocation(allocateQuantRisk(highVolSignal, {...cfg, marginUsdt: 80}, []), marginCap, 1.5, 1);
+    assert.equal(tighter.margin, 40, "primary alignment never increases a smaller shadow allocation");
+  }
+  assert.equal(alignShadowRisk(highVolSignal, baseConfig, receipt, "other").evidence.status, "independent");
+
+  // 52.65 / (58.5 * 0.1) evaluates to 8.999999999999998. A confirmed budget
+  // that buys exactly nine contracts must not lose one when applied to the shadow.
+  const contractGrid = { ...instrument, lotSize: 1, marketLotSize: 1, orderSizeMin: 1,
+    marketOrderSizeMin: 1, quantoMultiplier: 0.1, minNotional: 50 };
+  const pair = { ...baseConfig, leverage: 1 };
+  const chooseShadow = (marginCap: number) => selectCompatibleLeverage({
+    signal, config: pair, entry: 58.5, leverage: 1, marginCap, softEnabled: true, resolution,
+    risk: { extremeRoiPercent: -3, maxHoldingHours: 1 },
+  }, contractGrid, async cfg => allocateQuantRisk(signal, cfg, []));
+  const exact = await chooseShadow(52.65);
+  assert.equal(exact.config?.leverage, 1, "a primary cap on the exact contract grid must remain executable");
+  assert.equal(exact.evidence.candidates.at(-1)?.sizing?.contracts, 9);
+  const confirmed = sizeQuantSimulation(contractGrid, 58.5, 52.65, 1, 52.65);
+  assert.equal(confirmed.contracts, 9);
+  assert.equal(confirmed.margin, 52.65);
+  assert.equal((await chooseShadow(52.64999999999999)).config, null);
+  assert.throws(() => sizeQuantSimulation(contractGrid, 58.5, 52.64999999999999, 1, 52.65), /最小值/);
+  assert.throws(() => sizeQuantSimulation(contractGrid, 58.5, 100, 1, 52.64999999999999), /最小值/);
+  assert.equal(sizeQuantSimulation({ ...contractGrid, marketOrderSizeMax: 7, minNotional: 0 }, 58.5, 100, 1, 52.65).contracts, 7);
+  // A pre-order estimate with no matched primary fill must retain the old rounding.
+  assert.throws(() => sizeQuantSimulation(contractGrid, 58.5, 52.65, 1), /最小值/);
 }
 
 function testCompactPaperExitObservationReplay() {
@@ -342,88 +438,18 @@ async function testReportGateMetadataCompaction() {
 }
 
 function testDeployBackupPruning() {
-  const parsed = parseArgs(["prune", "--host", "127.0.0.1", "--apply", "--keep-releases", "3", "--keep-pre", "1"]);
+  const parsed = parseArgs(["prune", "--host", "127.0.0.1", "--apply", "--keep-releases", "3"]);
+  assert("action" in parsed && "apply" in parsed && "keepReleases" in parsed);
   assert.equal(parsed.action, "prune");
   assert.equal(parsed.apply, true);
   assert.equal(parsed.keepReleases, "3");
-  assert.equal(parsed.keepPre, "1");
   assert.throws(() => parseArgs(["prune", "--host", "127.0.0.1", "--keep-releases", "0"]), /Invalid retention count/);
-
-  const py = ["python3", "python"].find((cmd) => {
-    const r = spawnSync(cmd, ["--version"], { encoding: "utf8" });
-    return r.status === 0;
-  });
+  assert.throws(() => parseArgs(["deploy", "--host", "127.0.0.1", "--keep-releases", "3"]), /prune/);
+  assert.throws(() => parseArgs(["prune", "--host", "127.0.0.1", "--keep-pre", "1"]), /keep-pre/);
+  const py = ["python3", "python"].find(cmd => spawnSync(cmd, ["--version"]).status === 0);
   assert.ok(py, "python interpreter required to test scripts/ops/ecs_remote.py");
-
-  const tempRoot = mkdtempSync(join(tmpdir(), "quant-ecs-prune-"));
-  try {
-    const deployDir = join(tempRoot, ".deploy");
-    const releasesDir = join(deployDir, "releases");
-    mkdirSync(releasesDir, { recursive: true });
-    const ids = [
-      "20261226T000001-00000001",
-      "20261227T000001-00000002",
-      "20261228T000001-00000003",
-      "20261229T000001-00000004",
-      "20261230T000001-00000005",
-      "20261231T000001-00000006",
-      "20270101T000001-00000007",
-    ];
-    for (let i = 0; i < ids.length; i++) {
-      const dir = join(releasesDir, ids[i]);
-      mkdirSync(dir, { recursive: true });
-      writeFileSync(join(dir, "release.json"), JSON.stringify({ previous: i > 0 ? ids[i - 1] : "" }));
-      writeFileSync(join(dir, "success"), "");
-    }
-    writeFileSync(join(deployDir, "current-release"), ids[ids.length - 1]);
-    writeFileSync(join(deployDir, "lock"), "");
-    writeFileSync(join(deployDir, "nginx-20261226T000001-aabbccdd.conf"), "server {}");
-
-    const preDirs = ["pre-old-1", "pre-old-2", "pre-old-3", "pre-latest-4"];
-    const baseSec = Math.floor(Date.now() / 1000) - 400;
-    for (let i = 0; i < preDirs.length; i++) {
-      const dir = join(deployDir, preDirs[i]);
-      mkdirSync(dir, { recursive: true });
-      writeFileSync(join(dir, "dummy.bin"), "x".repeat(128));
-      const t = baseSec + i * 60;
-      utimesSync(dir, t, t);
-    }
-
-    const helperDir = resolve(process.cwd(), "scripts", "ops");
-    const runPrune = (applyFlag: boolean) => {
-      const code = `
-import json, sys
-sys.path.insert(0, sys.argv[1])
-import ecs_remote
-res = ecs_remote.prune_deploy_backups(sys.argv[2], keep_releases=5, keep_pre=1, apply=(sys.argv[3] == "1"))
-print(json.dumps(res))
-`;
-      const r = spawnSync(py, ["-c", code, helperDir, tempRoot, applyFlag ? "1" : "0"], { encoding: "utf8" });
-      assert.equal(r.status, 0, r.stderr);
-      return JSON.parse(r.stdout.trim());
-    };
-
-    const preview = runPrune(false);
-    assert.equal(preview.status, "preview");
-    assert.deepEqual(preview.removed_releases, ids.slice(0, 2));
-    assert.deepEqual(preview.removed_pre, ["pre-old-1", "pre-old-2", "pre-old-3"]);
-    assert.ok(existsSync(join(releasesDir, ids[0])), "preview must not delete files");
-
-    const applied = runPrune(true);
-    assert.equal(applied.status, "pruned");
-    assert.deepEqual(applied.removed_releases, ids.slice(0, 2));
-    assert.deepEqual(applied.removed_pre, ["pre-old-1", "pre-old-2", "pre-old-3"]);
-    assert.ok(!existsSync(join(releasesDir, ids[0])));
-    assert.ok(!existsSync(join(releasesDir, ids[1])));
-    for (const kept of ids.slice(2)) assert.ok(existsSync(join(releasesDir, kept)), `must keep ${kept}`);
-    assert.ok(existsSync(join(deployDir, "pre-latest-4")));
-    assert.ok(!existsSync(join(deployDir, "pre-old-1")));
-    assert.ok(existsSync(join(deployDir, "current-release")));
-    assert.ok(existsSync(join(deployDir, "lock")));
-    assert.ok(existsSync(join(deployDir, "nginx-20261226T000001-aabbccdd.conf")));
-  } finally {
-    rmSync(tempRoot, { recursive: true, force: true });
-  }
+  const run = spawnSync(py, ["-B", "tests/ecs_remote_test.py"], { encoding: "utf8" });
+  assert.equal(run.status, 0, run.stderr);
 }
 
 async function main() {

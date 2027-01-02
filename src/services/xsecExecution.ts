@@ -39,7 +39,7 @@ export function priceXsec<T extends Pick<CrossSectionalTarget, "price" | "side" 
 }
 
 /**
- * Re-price an xsec_momentum Post-Only (GTX) leg after a definite zero-fill cross/rejection (-5022 / expired),
+ * Re-price an xsec_momentum Post-Only (GTX) leg after a definite zero-fill cross (-5022),
  * stepping `extraTicks` (1..3) further into the passive side of a freshly read quote while preserving
  * the original xsec protection bounds, max distance cap, and strict non-crossing inequality.
  */

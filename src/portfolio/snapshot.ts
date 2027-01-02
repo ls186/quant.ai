@@ -715,9 +715,9 @@ export async function buildPortfolioSnapshot(
 			const broken =
 				!!f && !!p.thesis && sign * (f.last - p.thesis.invalidAt) <= 0;
 			const heldMs =
-				typeof p.openedAtMs === "number" && Number.isFinite(p.openedAtMs)
-					? Math.max(0, asOf - p.openedAtMs)
-					: Infinity;
+				typeof p.openedAtMs === "number" && Number.isSafeInteger(p.openedAtMs) && p.openedAtMs > 0 && p.openedAtMs <= asOf
+					? asOf - p.openedAtMs
+					: Number.NaN; // Missing or impossible timestamps cannot authorize time-based actions.
 			const sinceLastReduceMs =
 				typeof p.lastReduceAtMs === "number" && Number.isFinite(p.lastReduceAtMs)
 					? Math.max(0, asOf - p.lastReduceAtMs)
@@ -759,10 +759,9 @@ export async function buildPortfolioSnapshot(
 			const adverse4h = !!f && sign * f.return4h < -Math.max(0.005, 0.5 * atrPct);
 			const rawWeakening =
 				!!f && (thesisExpired || (heldMs >= 4 * hour && adverse4h) || fundingWeakening);
-			const reduceEligible =
-				sinceLastReduceMs >= 4 * hour &&
-				p.notional * 0.25 >= 6 &&
-				p.notional * 0.75 >= 10;
+			const validSize = Number.isFinite(p.notional) && p.notional > 0;
+			const reductionSizeAllowed = validSize && p.notional * 0.25 >= 6 && p.notional * 0.75 >= 10;
+			const reduceEligible = sinceLastReduceMs >= 4 * hour && reductionSizeAllowed;
 			const weakening = rawWeakening && reduceEligible;
 			const manageable = p.owner === "ai" && p.canExit && p.protected;
 
@@ -772,9 +771,7 @@ export async function buildPortfolioSnapshot(
 				if (initialRiskDist > 0) {
 					const canProfitReduce =
 						unrealizedR >= knobs.profitReduceMinR &&
-						sinceLastReduceMs >= 2 * hour &&
-						p.notional * 0.25 >= 6 &&
-						p.notional * 0.75 >= 10;
+						sinceLastReduceMs >= 2 * hour && reductionSizeAllowed;
 					const canProfitClose = unrealizedR >= knobs.profitCloseMinR;
 					const adverseOrFlat4h = adverse4h || sign * f.return4h <= 0;
 					// 持仓入场后长期未走出正向动能或持续逆向失血时，解锁受控减仓/平仓权，避免被迫连续 HOLD 坐等打满止损
@@ -785,14 +782,13 @@ export async function buildPortfolioSnapshot(
 					const canDecayClose =
 						(heldMs >= 6 * hour && unrealizedR <= -0.45 && adverseOrFlat4h) ||
 						(heldMs >= 12 * hour && unrealizedR <= -0.2 && adverseOrFlat4h) ||
-						(rawWeakening && !reduceEligible && unrealizedR <= -0.35);
+						// Only an uneconomic slice qualifies for this fallback. Cooldown cannot authorize a full exit.
+						(Number.isFinite(heldMs) && rawWeakening && validSize && !reductionSizeAllowed && unrealizedR <= -0.35);
 					const momentumDecay: HoldingMomentumDecay | undefined =
 						canDecayClose || canDecayReduce
 							? {
 									stage: canDecayClose ? "stalled" : "fading",
-									heldHours: Number.isFinite(heldMs)
-										? Number((heldMs / hour).toFixed(2))
-										: 0,
+									heldHours: Number((heldMs / hour).toFixed(2)),
 									unrealizedR: Number(unrealizedR.toFixed(3)),
 									adverse4h,
 								}

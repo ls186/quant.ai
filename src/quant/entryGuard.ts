@@ -60,14 +60,16 @@ export const QUANT_PAPER_DYNAMIC_DEPTH_NOTIONAL_MULT = 50;
  * Live and testnet always enforce the exact configured minDepthUsdt.
  * For paper evaluation, when explicitly enabled (QUANT_PAPER_DYNAMIC_DEPTH_FLOOR=true),
  * scale the 10bps depth floor proportionally to simulated trade notional (min 30,000 USDT,
- * never higher than config.minDepthUsdt) so liquid mid-caps with tight spreads are not starved.
+ * never higher than config.minDepthUsdt). Pass zero for pre-allocation screening
+ * and the contract-rounded fill notional for the final gate.
  */
 export function effectiveQuantMinDepthUsdt(
-  config: Pick<QuantConfig, "execution" | "minDepthUsdt" | "marginUsdt" | "leverage">,
+  config: Pick<QuantConfig, "execution" | "minDepthUsdt" | "marginUsdt" | "leverage"> & Partial<Pick<QuantConfig, "timeframe">>,
   dynamicPaperFloor = false,
+  notional = config.marginUsdt * config.leverage,
 ): number {
-  if (config.execution !== "paper" || !dynamicPaperFloor) return config.minDepthUsdt;
-  const notional = Math.max(0, Number(config.marginUsdt) * Number(config.leverage));
+  if (config.execution !== "paper" || !dynamicPaperFloor || (config.timeframe && config.timeframe !== "15m") ||
+      !Number.isFinite(notional) || notional < 0) return config.minDepthUsdt;
   const dynamicFloor = Math.max(
     QUANT_PAPER_DYNAMIC_DEPTH_MIN_USDT,
     Math.ceil(notional * QUANT_PAPER_DYNAMIC_DEPTH_NOTIONAL_MULT),

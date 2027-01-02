@@ -70,6 +70,22 @@ export function floorOrderQuantity(quantity: number, lotSize: number, maxSize: n
   return Number(`${units / stepUnits * stepUnits}e-${scale}`);
 }
 
+/** Divide a decimal margin by the cost of a whole lot before rounding down.
+ * Reapplying an already filled budget must neither lose a lot nor borrow one. */
+export function floorContractsForMargin(margin: number, leverage: number, price: number,
+  rules: ReturnType<typeof readContractQuantityRules>): number {
+  if (![margin, price, rules.multiplier, rules.step, rules.max].every(n => Number.isFinite(n) && n > 0)
+    || !Number.isSafeInteger(leverage) || leverage < 1) return 0;
+  const budget = decimalParts(margin), entry = decimalParts(price);
+  const mult = decimalParts(rules.multiplier), step = decimalParts(rules.step);
+  const lotScale = entry.scale + mult.scale + step.scale;
+  const scale = Math.max(budget.scale, lotScale);
+  const notional = budget.units * BigInt(leverage) * 10n ** BigInt(scale - budget.scale);
+  const lotCost = entry.units * mult.units * step.units * 10n ** BigInt(scale - lotScale);
+  const lots = notional / lotCost;
+  return floorOrderQuantity(Number(`${lots * step.units}e${-step.scale}`), rules.step, rules.max);
+}
+
 /** Only for reduction plans that explicitly permit rounding a partial close up to one lot. */
 export function ceilCloseQuantity(quantity: number, lotSize: number, percentage = 100): number {
   if (![quantity, lotSize, percentage].every(value => Number.isFinite(value) && value > 0) || percentage > 100) return 0;

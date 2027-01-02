@@ -1,4 +1,4 @@
-import { assertOrderQuantity, contractNumber, floorOrderQuantity, meetsMinimumNotional, readContractQuantityRules } from "../utils/orderUtils";
+import { assertOrderQuantity, contractNumber, floorContractsForMargin, floorOrderQuantity, meetsMinimumNotional, readContractQuantityRules } from "../utils/orderUtils";
 import { scannerUsesMainnet } from "../services/scannerMarketSource";
 import { quantEnvironment } from "./environment";
 
@@ -31,13 +31,17 @@ export function validateSimulationInstrument(value: SimulationInstrument | null 
 }
 
 /** Simulated market quantity follows the same published grid, without increasing the budget. */
-export function sizeQuantSimulation(info: any, entry: number, marginBudget: number, leverage: number) {
+export function sizeQuantSimulation(info: any, entry: number, marginBudget: number, leverage: number, primaryMarginCap?: number) {
+  if (primaryMarginCap !== undefined) marginBudget = Math.min(marginBudget, primaryMarginCap);
   if (![entry, marginBudget, leverage].every(n => Number.isFinite(n) && n > 0) || !Number.isInteger(leverage) || leverage > 125)
     throw new Error("影子成交价格、保证金或杠杆无效");
   const rules = readContractQuantityRules(info, "market");
   const minNotional = info.minNotional === undefined ? 0 : contractNumber(info.minNotional);
   if (!Number.isFinite(minNotional) || minNotional < 0) throw new Error("影子最低名义金额约束无效");
-  const contracts = floorOrderQuantity(marginBudget * leverage / (entry * rules.multiplier), rules.step, rules.max);
+  // Only a matched shadow reapplies an actual fill. Preserve the exchange preflight estimate.
+  const contracts = primaryMarginCap === undefined
+    ? floorOrderQuantity(marginBudget * leverage / (entry * rules.multiplier), rules.step, rules.max)
+    : floorContractsForMargin(marginBudget, leverage, entry, rules);
   assertOrderQuantity(contracts, rules);
   const quantity = contracts * rules.multiplier, notional = quantity * entry, margin = notional / leverage;
   if (![quantity, notional, margin].every(n => Number.isFinite(n) && n > 0) || margin > marginBudget + Number.EPSILON * marginBudget * 4)

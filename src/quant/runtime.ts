@@ -54,7 +54,7 @@ import { getAccountHalt, inspectEntryAccount } from "../services/accountSafety";
 import { getRuntimeNumber, getRuntimeString } from "../utils/runtimeConfig";
 import { createLogger } from "../utils/loggerUtils";
 import {runtimeMonitoring, runtimeMonitoringWriterStats} from '../services/runtimeMonitoring';
-import { quantEntryPlan } from "./entryPlan";
+import { quantEntryPlan, quantFilledStopRisk } from "./entryPlan";
 import { refreshQuantPaperPositions } from "./paperLifecycle";
 import { pendingQuantOrders } from "./orderJournal";
 import { pendingPositionCycleOrders } from "../scanner/utils/pendingPositionCycleOrders";
@@ -305,7 +305,7 @@ async function portfolioAllocation(s: QuantSignal, c: QuantConfig, entry=s.entry
     account?{equity:account.valuation.currentEquity,config:sizingConfig}:undefined,
     quantStrategyHealthRiskScale(await loadQuantStrategyHealth(db,s.strategy),c.execution));
 }
-async function execute(s: QuantSignal, c: QuantConfig, id: string, entryAllowed: () => boolean, ranking: unknown, signalConfig:QuantSignalConfig, shadow?: QuantShadowContext, shadowRiskAlignment?:ReturnType<typeof alignShadowRisk>['evidence'],
+async function execute(s: QuantSignal, c: QuantConfig, id: string, entryAllowed: () => boolean, ranking: unknown, signalConfig:QuantSignalConfig, shadow?: QuantShadowContext, shadowAlignment?:ReturnType<typeof alignShadowRisk>,
   newsContext?: {time: Date; evidence: ReturnType<ReturnType<typeof captureNewsShadowEvidence>>}) {
 	if (shadow) {
     if (c.execution !== "paper") throw new Error("伴随影子验证只允许模拟执行");
@@ -346,11 +346,13 @@ async function execute(s: QuantSignal, c: QuantConfig, id: string, entryAllowed:
   let leverageSelection: LeverageSelectionEvidence | undefined;
   // Keep unscaled base caps for subsequent portfolioAllocation calls so signal/health riskScale is applied once.
   let allocationConfig: QuantConfig = c;
-  let selectedMarginCap = c.marginUsdt;
+  const shadowRiskAlignment = shadowAlignment?.evidence;
+  const primaryMarginCap = shadowRiskAlignment?.status === "primary_risk_capped" ? shadowAlignment?.marginCap : undefined;
+  let selectedMarginCap = primaryMarginCap ?? c.marginUsdt;
   let selectedRiskCap = c.maxTradeLossUsdt;
   const paperDynamicDepthFloor = c.execution === "paper" &&
     (await getRuntimeString("QUANT_PAPER_DYNAMIC_DEPTH_FLOOR", process.env.QUANT_PAPER_DYNAMIC_DEPTH_FLOOR || "false")).trim().toLowerCase() === "true";
-  const effectiveMinDepthUsdt = effectiveQuantMinDepthUsdt(c, paperDynamicDepthFloor);
+  const effectiveMinDepthUsdt = effectiveQuantMinDepthUsdt(c, paperDynamicDepthFloor, 0);
   const lowering = process.env.QUANT_AUTO_LOWER_LEVERAGE || "false";
   if(!["true","false"].includes(lowering))throw new Error("QUANT_AUTO_LOWER_LEVERAGE 必须为 true 或 false");
   if(lowering === "true") {
@@ -374,7 +376,7 @@ async function execute(s: QuantSignal, c: QuantConfig, id: string, entryAllowed:
     const {freezeQuantExitRisk}=await import("./exitPolicy");
     const base=getStrategyParams(getTradingStrategy());
     const resolution=getRiskResolutionEvidence(await getEffectiveProtectionParams(applyPositionProfileToParams(base,"scalp"),s.symbol));
-    const selected=await selectCompatibleLeverage({signal:s,config:c,entry:quote.executable!,leverage:c.leverage,risk:freezeQuantExitRisk(s),softEnabled:base.enableCodeLevelProtection,resolution},
+    const selected=await selectCompatibleLeverage({signal:s,config:c,marginCap:primaryMarginCap,entry:quote.executable!,leverage:c.leverage,risk:freezeQuantExitRisk(s),softEnabled:base.enableCodeLevelProtection,resolution},
       instrument,candidate=>portfolioAllocation(s,candidate,quote.executable!),assertSelection);
     assertSelection();leverageSelection=selected.evidence;leverageSelectionRevision=revision;
     if(!selected.config || !selected.allocationConfig){await event(id,s.symbol,s.strategy,s.barClose,c.execution,"blocked","没有同时满足兼容、数量与风险预算的杠杆候选",{signal:s,config:c,leverageSelection});return;}
@@ -382,8 +384,10 @@ async function execute(s: QuantSignal, c: QuantConfig, id: string, entryAllowed:
     allocationConfig=selected.allocationConfig;
     selectedMarginCap=Math.min(selectedMarginCap,selected.marginCap);
     selectedRiskCap=Math.min(selectedRiskCap,selected.riskCap);
+  } else if (shadowAlignment) {
+    c = {...c, marginUsdt: selectedMarginCap};
   }
-	const allocation=clampQuantAllocation(await portfolioAllocation(s,allocationConfig),selectedMarginCap,selectedRiskCap,c.leverage);
+	const allocation=clampQuantAllocation(await portfolioAllocation(s,allocationConfig),selectedMarginCap,selectedRiskCap,c.leverage,c.execution);
 	const marginBudget = allocation.margin;
 	if(marginBudget<=1e-8){await event(id,s.symbol,s.strategy,s.barClose,c.execution,"blocked",allocation.reason,{signal:s,config:c,portfolio:{ranking,allocation}});return;}
 	const blocked = await budget({ ...c, marginUsdt: marginBudget }, s);
@@ -405,8 +409,11 @@ async function execute(s: QuantSignal, c: QuantConfig, id: string, entryAllowed:
   const quoteMaxAgeMs = 15000;
 	const marketClient = createScannerMarketClient(), contract = `${s.symbol}_USDT`;
 	const instrument = await marketClient.getContractInfo(contract);
+	// Sample enough levels for the largest still-possible fill. A smaller final
+	// allocation or lot-size rounding may legitimately need fewer of them.
+	const samplingDepth = effectiveQuantMinDepthUsdt(c, paperDynamicDepthFloor, marginBudget * c.leverage);
 	const book = await readEntryLiquidity(depth=>marketClient.getOrderBook(contract,depth),s.entry,s.side,{
-		...deviationLimits,maxSpreadBps:c.maxSpreadBps,minDepthUsdt:effectiveMinDepthUsdt,
+		...deviationLimits,maxSpreadBps:c.maxSpreadBps,minDepthUsdt:samplingDepth,
 	},Number(instrument.quantoMultiplier ?? instrument.quanto_multiplier));
 	assertEntry();
 	const bid = Number(book.bid),
@@ -414,7 +421,7 @@ async function execute(s: QuantSignal, c: QuantConfig, id: string, entryAllowed:
 	const spread = ((ask - bid) / ((bid + ask) / 2)) * 10000;
 	const executionDepth = Number(book.depthUsdt);
 	const bookEvidence = {source:marketSource,bid,ask,spreadBps:spread,executionDepthUsdt:executionDepth,
-    sampling:book.sampling,quoteTiming:book.quoteTiming};
+    sampling:book.sampling,quoteTiming:book.quoteTiming,...(paperDynamicDepthFloor && {minDepthUsdt:effectiveMinDepthUsdt})};
 	if (
 		![bid, ask, spread, executionDepth].every(Number.isFinite) ||
 		bid <= 0 ||
@@ -438,12 +445,29 @@ async function execute(s: QuantSignal, c: QuantConfig, id: string, entryAllowed:
 				(s.side === "long" ? ask : bid) *
 				(1 + ((s.side === "long" ? 1 : -1) * c.slippageBpsPerSide) / 10000),
 			fundingCoverage=await capturePaperFundingCoverage(db,marketSource),
-      finalAllocation=clampQuantAllocation(await portfolioAllocation(s,allocationConfig,entry),marginBudget,allocation.riskBudget,c.leverage);
+      finalAllocation=clampQuantAllocation(await portfolioAllocation(s,allocationConfig,entry),marginBudget,allocation.riskBudget,c.leverage,c.execution);
 		if(finalAllocation.margin<=1e-8)throw new Error(finalAllocation.reason);
 		const info = instrument;
 		assertQuantLeverage(c.leverage, info);
-		const sizing = sizeQuantSimulation(info, entry, finalAllocation.margin, c.leverage);
+		const sizing = sizeQuantSimulation(info, entry, finalAllocation.margin, c.leverage, primaryMarginCap);
 		const { margin, quantity } = sizing;
+		if (paperDynamicDepthFloor) {
+			const minDepthUsdt = effectiveQuantMinDepthUsdt(c, true, sizing.notional);
+			bookEvidence.minDepthUsdt = minDepthUsdt;
+			if (executionDepth < minDepthUsdt) {
+				await event(id,s.symbol,s.strategy,s.barClose,c.execution,"blocked",
+					`盘口门槛未通过：${liquidityMessage(book, s.side, {...c, minDepthUsdt})}`,
+					{signal:s, config:c, book:bookEvidence, limits:{maxSpreadBps:c.maxSpreadBps,minDepthUsdt},
+						simulation:sizing, portfolio:{ranking,allocation:finalAllocation}});
+				return;
+			}
+		}
+		const stopRisk = quantFilledStopRisk(s, c, entry, quantity);
+		if (!(stopRisk <= finalAllocation.riskBudget + 1e-8)) {
+			await event(id,s.symbol,s.strategy,s.barClose,c.execution,"blocked","超出单笔风险预算",
+				{signal:s, config:c, book:bookEvidence, stopRisk, portfolio:{ranking,allocation:finalAllocation}});
+			return;
+		}
 		const observedAt = Date.now();
 		assertEntry();
 		if (marketSource !== quantSimulationSource() || observedAt - quoteStartedAt >= quoteMaxAgeMs || observedAt >= s.expiresAt)
@@ -486,7 +510,9 @@ async function execute(s: QuantSignal, c: QuantConfig, id: string, entryAllowed:
       if(finalAllocation.sizing) {
         const equity=accountEvidence.equityAfter+accountEvidence.openingFee-accountEvidence.newUnrealized;
         const report=finalAllocation.sizing;
-        const blocked=sizingFillRisk({...report,approvedRiskUsdt:Math.min(report.approvedRiskUsdt,equity*entrySizingSettings.riskPercent/100)},quantity,entry);
+        report.approvedRiskUsdt = Math.min(report.approvedRiskUsdt, finalAllocation.riskBudget,
+          equity * entrySizingSettings.riskPercent / 100);
+        const blocked = sizingFillRisk(report, quantity, entry);
         if(blocked)throw new Error(blocked);
         updateEntrySizing(report,margin,c.leverage,"合约数量向下取整",entry);
       }
@@ -1012,7 +1038,7 @@ async function executeQuantCandidates(candidates: QuantSignal[], c: QuantConfig,
     let metadataReader:{source:string;requestedAt:number;read:(contract:string)=>unknown}|undefined;
     const rankingPaperDynamicDepth = c.execution === "paper" &&
       (await getRuntimeString("QUANT_PAPER_DYNAMIC_DEPTH_FLOOR", process.env.QUANT_PAPER_DYNAMIC_DEPTH_FLOOR || "false")).trim().toLowerCase() === "true";
-    const rankingMinDepthUsdt = effectiveQuantMinDepthUsdt(c, rankingPaperDynamicDepth);
+    const rankingMinDepthUsdt = effectiveQuantMinDepthUsdt(c, rankingPaperDynamicDepth, 0);
     for(const item of anchorRanked) {
       await yieldToEventLoop();
       const signal=item.signal,started=Date.now();
@@ -1088,7 +1114,7 @@ async function executeQuantCandidates(candidates: QuantSignal[], c: QuantConfig,
         const leverage=validation&&item.executionAssessment.allowed
           ? validationLeverageForStop(s,candidateConfig,item.executionAssessment.entry) : candidateConfig.leverage;
         const newsContext = {time: new Date(), evidence: await readNewsEvidence.wait(300)};
-        const result=await execute(s,{...candidateConfig,leverage},id,entryAllowed,ranking,signalConfig,shadow,alignment?.evidence,newsContext);
+        const result=await execute(s,{...candidateConfig,leverage},id,entryAllowed,ranking,signalConfig,shadow,alignment,newsContext);
         if (!shadow) {
           void recordRuntimeNewsShadowAssessment({
             origin: "quant", paperSource: c.execution === "paper" ? forecastSource : undefined,

@@ -45,7 +45,10 @@ async function main(){
   release();await running;
   const cancelled=await submit('alert','CANCEL');assert.equal(await cancelPendingDispatch(db,cancelled.job.id),true);
   assert.equal((await dispatchJobs(db)).find(j=>j.id===cancelled.job.id)?.status,'skipped');
-  assert.equal((await duePositions(db,config,environment,now)).length,0,'Explicit UID conclusion covers only unchanged exposure');
+  let reads=0;
+  const measured={execute:async (query:Parameters<typeof db.execute>[0])=>{reads++;return db.execute(query);}};
+  assert.equal((await duePositions(measured,config,environment,now,undefined,new Set(['p1']))).length,0,'Explicit UID conclusion covers only unchanged exposure');
+  assert.equal(reads,1,'Gap polling must fetch positions and their review coverage in one read');
   assert.equal((await dispatchCoverage(db,config,environment))[0].valid,true);
   // A cooldown on BTC must not block a ready ETH task at the head of the same queue.
   now+=1000;let next='';const drain=new DecisionDispatcher(db,{environment:()=>environment,enabled:async()=>true,now:()=>now,run:async job=>{
@@ -55,7 +58,11 @@ async function main(){
   const freshGap=await enqueueDispatch(db,{source:'gap',symbol:'BTC',environment,options:{}},now+900000);
   now+=901000;await drain.drain();assert.equal((await dispatchJobs(db)).find(j=>j.id===freshGap.job.id)?.status,'skipped','Fresh coverage skips pending gap');
   await db.execute("UPDATE positions SET stop_loss=95 WHERE position_uid='p1'");
-  assert.equal((await duePositions(db,config,environment,now)).length,1,'Stop changes invalidate old coverage');
+  const changed=await duePositions(db,config,environment,now);
+  assert.equal(changed.length,1,'Stop changes invalidate old coverage');
+  assert.deepEqual({...changed[0]},{...original,stop_loss:95},'Only the position itself can be exposed to the dispatcher');
+  assert.equal((await duePositions(db,config,environment,now,undefined,new Set(['p2']))).length,0);
+  assert.equal((await duePositions(db,config,environment,now,'ETH')).length,0);
   assert.equal((await duePositions(db,config,'another-account',now)).length,1);
   // A model may return success without a per-position conclusion; that must not suppress the next gap.
   assert.equal((await dispatchCoverage(db,config,environment))[0].valid,false);

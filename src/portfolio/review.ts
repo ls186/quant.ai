@@ -1,6 +1,8 @@
 import {signalBatch} from "../scanner/portfolioSignals";
 import type { Client, Row } from "@libsql/client";
 import { digest } from "./policy";
+import { duePositions } from "../services/decisionDispatch";
+import { isPositionAutoManagePaused } from "../quant/executionContext";
 import type { IExchangeClient } from "../services/exchangeClient";
 import {readSnapshots} from "../database/portfolioArchive";
 import type { Proposal } from "./planner";
@@ -80,6 +82,37 @@ export async function resolveRecheck(db: Pick<Client,"execute">, environment:str
 	return window;
 }
 
+// A skipped HOLD contains no model decision. Use live positions and the dispatch
+// coverage clock, never the timestamp of the most recent skip or its entry signals.
+async function dueSkippedHold(db: Client, row: Row, s: PortfolioSnapshot, now: number, gap: number, interval: number) {
+	if (row.proposal != null || row.status !== "reviewed" || row.mode !== "execute" || s.policy.mode !== "execute" ||
+		row.id !== s.snapshotId || row.environment !== s.environment || row.epoch !== s.epoch ||
+		row.as_of !== s.asOf || row.cycle !== s.cycle || s.asOf > now ||
+		![now, gap, interval].every(Number.isSafeInteger) || gap <= 0 || interval < 1) return null;
+	const {snapshotId, ...body} = s;
+	if (digest(body) !== snapshotId || digest(s.policy) !== s.policyHash) return null;
+	const holdings = new Map(s.holdings.filter(h => h.manageable).map(h => [h.uid, h]));
+	if (!holdings.size) return null;
+	const positions = await duePositions(db, {gapMinutes: gap}, s.environment, now, undefined, holdings);
+	const due = new Set<string>();
+	for (const p of positions) {
+		const h = holdings.get(p.position_uid);
+		if (h && p.source === "llm" && p.opened_strategy === "portfolio" && !isPositionAutoManagePaused(p.intent_note) &&
+			h.symbol === String(p.symbol).replace(/_USDT$/, "") && h.side === p.side)
+			due.add(h.symbol);
+	}
+	if (!due.size) return null;
+	// A single expiring claim per environment allows retry after failed dispatch.
+	// Completed reviews update decision-coverage independently.
+	const claim = await db.execute({
+		sql: `INSERT INTO system_config(key,value,updated_at) VALUES(?,?,?)
+		      ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at
+		      WHERE CAST(system_config.value AS INTEGER)<=?`,
+		args: ["portfolio-hold-review:" + s.environment, String(now), new Date(now).toISOString(), now - interval * 60_000],
+	});
+	return claim.rowsAffected ? {focusSymbols: [...due].sort()} : null;
+}
+
 // A wait never authorizes a delayed order.
 export async function dueReview(
 	db: Client,
@@ -93,12 +126,15 @@ export async function dueReview(
 	await initPortfolio(db);
 	const row = (
 		await db.execute({
-			sql: `SELECT * FROM ai_portfolio_cycles WHERE environment=? AND epoch=? AND cycle NOT LIKE 'alert-%' AND cycle NOT LIKE 'funding-%' AND cycle NOT LIKE 'recheck-%' AND (proposal IS NOT NULL OR (mode='execute' AND status='reviewed' AND reason='no_eligible_entry')) ORDER BY as_of DESC LIMIT 1`,
+			sql: `SELECT * FROM ai_portfolio_cycles WHERE environment=? AND epoch=? AND cycle NOT LIKE 'alert-%' AND cycle NOT LIKE 'funding-%' AND cycle NOT LIKE 'recheck-%' AND (proposal IS NOT NULL OR (mode='execute' AND status='reviewed' AND reason IN ('no_eligible_entry','no_actionable_review'))) ORDER BY as_of DESC LIMIT 1`,
 			args: [environment, epoch],
 		})
 	).rows[0];
-	if (!row || now - Number(row.as_of) < 60000) return null;
+	if (!row) return null;
+	const skippedHold = row.reason === "no_actionable_review";
+	if (skippedHold ? !(gapMinutes > 0) : now - Number(row.as_of) < 60000) return null;
 	const [s] = await readSnapshots(db,[row]);
+	if (skippedHold) return dueSkippedHold(db, row, s, now, gapMinutes, intervalMinutes);
 	const plan = row.proposal ? JSON.parse(String(row.proposal)) as Proposal : null;
 	const gateWindow = !plan && entryGateWindow(row,s,now,intervalMinutes,gapMinutes);
 	if (!plan && !gateWindow) return null;

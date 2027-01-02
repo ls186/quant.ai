@@ -158,86 +158,91 @@ def restore_files(root, backup):
             target.unlink()
 
 
-def prune_deploy_backups(root, keep_releases=5, keep_pre=1, apply=True):
-    """Prune expired .deploy/releases and .deploy/pre-* directories safely without touching active rollback chains."""
+def _backup_payload(backup, meta):
+    """Return file paths only for a managed release with an exact payload manifest."""
+    saved = meta.get("saved")
+    if meta.get("managed_release") != backup.name or not isinstance(saved, list):
+        raise ValueError("invalid managed release marker")
+    if any(not isinstance(name, str) for name in saved) or len(set(saved)) != len(saved):
+        raise ValueError("invalid backup manifest")
+    if not set(meta["deleted"]) <= set(saved) <= set(meta["changed"] + meta["deleted"]):
+        raise ValueError("backup manifest does not match release")
+    files = backup / "files"
+    paths = {artifact_path(files, name) for name in saved}
+    directories = {parent for path in paths for parent in path.parents if files in parent.parents or parent == files}
+    # Reject unknown data and links before retiring any release, including the newest ones.
+    expected = paths | directories | {backup / "success", backup / "release.json"}
+    for path in backup.rglob("*"):
+        if path.is_symlink() or path not in expected or path.resolve() != path:
+            raise ValueError("unexpected file in managed release")
+        if path in directories and not path.is_dir():
+            raise ValueError("invalid backup directory")
+    if any(not path.is_file() for path in paths):
+        raise ValueError("backup file missing")
+    return paths, directories
+
+
+def prune_deploy_backups(root, keep_releases=5, apply=False):
+    """Retire old rollback payloads on the verified active chain. Never scan by age."""
     root = safe_root(root)
-    if keep_releases < 1 or keep_pre < 1:
-        raise ValueError("keep_releases and keep_pre must be >= 1")
-    deploy_dir = root / ".deploy"
-    if not deploy_dir.is_dir() or deploy_dir.is_symlink():
-        return {"status": "empty", "removed_releases": [], "removed_pre": [], "kept_releases": [], "kept_pre": []}
+    if type(keep_releases) is not int or not 1 <= keep_releases <= 100:
+        raise ValueError("keep_releases must be between 1 and 100")
+    deploy = root / ".deploy"
+    releases = deploy / "releases"
+    active = deploy / "current-release"
+    if active.is_symlink() or releases.is_symlink() or releases.resolve() != releases:
+        raise ValueError("unsafe deployment paths")
+    cursor = active.read_text().strip() if active.is_file() else ""
+    seen = set()
+    kept, expired = [], []
+    while cursor:
+        if not re.fullmatch(r"[0-9]{8}T[0-9]{6}-[a-f0-9]{8}", cursor) or cursor in seen:
+            raise ValueError("invalid release chain")
+        seen.add(cursor)
+        backup = releases / cursor
+        record, success, retired = backup / "release.json", backup / "success", backup / "pruned"
+        if (backup.is_symlink() or backup.resolve() != backup or not record.is_file()
+                or any(p.is_symlink() for p in (record, success, retired))):
+            raise ValueError("invalid release directory")
+        meta = json.loads(record.read_text())
+        if (not isinstance(meta, dict) or not isinstance(meta.get("previous"), str)
+                or not all(isinstance(meta.get(key), list) for key in ("changed", "deleted"))):
+            raise ValueError("invalid release metadata")
+        names = meta["changed"] + meta["deleted"]
+        if not names or any(not isinstance(name, str) for name in names) or len(set(names)) != len(names):
+            raise ValueError("invalid release artifacts")
+        for name in names:
+            artifact_path(backup / "files", name)
+        if retired.is_file() and not success.exists() and meta.get("managed_release") == cursor:
+            break  # An earlier explicit prune already bounded this chain.
+        if not success.is_file() or retired.exists():
+            raise ValueError("release success marker missing")
+        if "managed_release" in meta or "saved" in meta:
+            paths, directories = _backup_payload(backup, meta)
+            if len(seen) > keep_releases:
+                expired.append((backup, paths, directories))
+            else:
+                kept.append(cursor)
+        else:
+            kept.append(cursor)  # Legacy releases have no explicit rotation permission.
+        cursor = meta["previous"]
 
-    protected_releases = set()
-    active_file = deploy_dir / "current-release"
-    cursor = active_file.read_text().strip() if active_file.is_file() else ""
-    releases_dir = deploy_dir / "releases"
-    while cursor and len(protected_releases) < keep_releases and cursor not in protected_releases:
-        if not re.fullmatch(r"[0-9]{8}T[0-9]{6}-[a-f0-9]{8}", cursor):
-            break
-        protected_releases.add(cursor)
-        meta_path = releases_dir / cursor / "release.json"
-        if not meta_path.is_file() or meta_path.is_symlink():
-            break
-        try:
-            cursor = str(json.loads(meta_path.read_text()).get("previous") or "").strip()
-        except Exception:
-            break
-
-    all_releases = []
-    if releases_dir.is_dir() and not releases_dir.is_symlink():
-        for entry in sorted(releases_dir.iterdir(), key=lambda p: p.name, reverse=True):
-            if entry.is_symlink() or not entry.is_dir():
-                continue
-            if not re.fullmatch(r"[0-9]{8}T[0-9]{6}-[a-f0-9]{8}", entry.name):
-                continue
-            all_releases.append(entry)
-            if len(protected_releases) < keep_releases:
-                protected_releases.add(entry.name)
-
-    pre_entries = [
-        entry for entry in deploy_dir.iterdir()
-        if not entry.is_symlink() and entry.is_dir() and entry.name.startswith("pre-")
-    ]
-    all_pre = sorted(pre_entries, key=lambda p: p.stat().st_mtime, reverse=True)
-    protected_pre = {entry.name for entry in all_pre[:keep_pre]}
-
-    removed_releases = []
-    removed_pre = []
-    freed_bytes = 0
-
-    def dir_size(path):
-        total = 0
-        for p in path.rglob("*"):
-            if p.is_file() and not p.is_symlink():
-                try:
-                    total += p.stat().st_size
-                except OSError:
-                    pass
-        return total
-
-    for entry in all_releases:
-        if entry.name in protected_releases:
-            continue
-        freed_bytes += dir_size(entry)
-        removed_releases.append(entry.name)
-        if apply:
-            shutil.rmtree(str(entry))
-
-    for entry in all_pre:
-        if entry.name in protected_pre:
-            continue
-        freed_bytes += dir_size(entry)
-        removed_pre.append(entry.name)
-        if apply:
-            shutil.rmtree(str(entry))
-
+    freed = sum(path.stat().st_size for _, paths, _ in expired for path in paths)
+    if apply:
+        for backup, paths, directories in reversed(expired):
+            # Withdraw rollback permission first. Keeping release.json preserves the
+            # previous pointer even after rolling back every retained version.
+            os.replace(str(backup / "success"), str(backup / "pruned"))
+            for path in paths:
+                path.unlink()
+            for directory in sorted(directories, key=lambda p: len(p.parts), reverse=True):
+                directory.rmdir()
     return {
         "status": "pruned" if apply else "preview",
-        "kept_releases": sorted(protected_releases),
-        "kept_pre": sorted(protected_pre),
-        "removed_releases": sorted(removed_releases),
-        "removed_pre": sorted(removed_pre),
-        "freed_bytes": freed_bytes,
+        "kept_releases": kept,
+        "removed_releases": [backup.name for backup, _, _ in expired],
+        "removed_pre": [],
+        "freed_bytes": freed,
     }
 
 
@@ -261,11 +266,14 @@ def apply_release(root, manifest, stage, restart, healthy):
     backup.mkdir(parents=True, mode=0o700)
     active = root / ".deploy" / "current-release"
     plan["previous"] = active.read_text().strip() if active.is_file() else ""
+    saved = []
     for name in plan["changed"] + plan["deleted"]:
         source = root / name
         if source.is_file():
             atomic_copy(source, backup / "files" / name)
-    (backup / "release.json").write_text(json.dumps(plan, indent=2))
+            saved.append(name)
+    meta = {**plan, "managed_release": ident, "saved": saved}
+    (backup / "release.json").write_text(json.dumps(meta, indent=2))
     try:
         for name in plan["changed"]:
             atomic_copy(stage / name, artifact_path(root, name))
@@ -284,12 +292,7 @@ def apply_release(root, manifest, stage, restart, healthy):
         raise RuntimeError("release failed; files rolled back; service recovered={}: {}".format(recovered, error))
     (backup / "success").touch()
     active.write_text(ident)
-    prune_result = None
-    try:
-        prune_result = prune_deploy_backups(root, keep_releases=5, keep_pre=1, apply=True)
-    except Exception as error:
-        prune_result = {"status": "skipped", "error": str(error)}
-    return {"status": "deployed", "release": ident, "prune": prune_result, **plan}
+    return {"status": "deployed", "release": ident, **plan}
 
 
 def rollback_release(root, ident, restart, healthy):
@@ -611,20 +614,22 @@ def main():
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--restart", action="store_true")
     parser.add_argument("--release")
-    parser.add_argument("--keep-releases", type=int, default=5)
-    parser.add_argument("--keep-pre", type=int, default=1)
+    parser.add_argument("--keep-releases", type=int)
     args = parser.parse_args()
+    if args.keep_releases is not None and args.action != "prune":
+        parser.error("--keep-releases is only valid for prune")
     root = safe_root(Path(args.root))
     work = Path(args.work)
     if args.action == "status":
         result = {"root": str(root), "healthy": health(args.port), "free_bytes": shutil.disk_usage(str(root)).free,
                   "releases": sorted(p.name for p in (root / ".deploy/releases").glob("*") if (p / "success").is_file())}
     elif args.action == "prune":
+        keep = args.keep_releases if args.keep_releases is not None else 5
         if args.apply:
             with deployment_lock(root):
-                result = prune_deploy_backups(root, keep_releases=args.keep_releases, keep_pre=args.keep_pre, apply=True)
+                result = prune_deploy_backups(root, keep_releases=keep, apply=True)
         else:
-            result = prune_deploy_backups(root, keep_releases=args.keep_releases, keep_pre=args.keep_pre, apply=False)
+            result = prune_deploy_backups(root, keep_releases=keep)
     elif args.action == "logs":
         result = cleanup_logs(args.apply)
     elif args.action in ("https", "proxy"):

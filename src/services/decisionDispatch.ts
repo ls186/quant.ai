@@ -173,12 +173,19 @@ export async function enqueueDispatch(db:Client,input:{source:DispatchSource;sym
     await tx.commit();return {job,duplicate:false};
   }catch(e){await tx.rollback();throw e;}finally{tx.close();}
 }
-export async function duePositions(db:Pick<Client,'execute'>,config:DispatchConfig,environment:string,now=Date.now(),symbol?:string){
-  const rows=(await db.execute('SELECT * FROM positions WHERE ABS(CAST(quantity AS REAL))>0')).rows;
+export async function duePositions(db:Pick<Client,'execute'>,config:Pick<DispatchConfig,'gapMinutes'>,
+  environment:string,now=Date.now(),symbol?:string,eligible?:{has(uid:string):boolean}){
+  // Read each position and its coverage from one snapshot. system_config.key is unique.
+  const rows=(await db.execute({
+    sql:`SELECT p.*,c.value AS review_coverage FROM positions AS p
+         LEFT JOIN system_config AS c ON c.key=(? || p.position_uid)
+         WHERE ABS(CAST(p.quantity AS REAL))>0`,
+    args:[COVER],
+  })).rows;
   const due:any[]=[];
-  for(const p of rows){
-    if(!p.position_uid||(symbol&&p.symbol!==symbol))continue;
-    const coverage=await read<{at:number;fingerprint:string;environment:string}>(db,COVER+String(p.position_uid));
+  for(const {review_coverage,...p} of rows){
+    if(!p.position_uid||(symbol&&p.symbol!==symbol)||(eligible&&!eligible.has(String(p.position_uid))))continue;
+    const coverage=review_coverage==null?undefined:JSON.parse(String(review_coverage));
     if(coverage?.environment===environment&&coverage.fingerprint===positionFingerprint(p)&&now-coverage.at<config.gapMinutes*60000)continue;
     const openedAt=Date.parse(String(p.opened_at));
     if(!coverage&&Number.isFinite(openedAt)&&now-openedAt<config.gapMinutes*60000)continue;

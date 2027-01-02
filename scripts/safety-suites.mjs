@@ -11,6 +11,7 @@ export const safetySuites = {
     'equityDirectoryIsolation.test.ts',
     'equityObservation.test.ts',
     'equitySupply.test.ts',
+    'equityXsecPassiveRetry.test.ts',
     'positionAdjustQuantGuard.test.ts',
     'binancePositionFundingOverlap.test.ts',
     'businessReceipts.test.ts',

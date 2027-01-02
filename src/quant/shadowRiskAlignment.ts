@@ -4,7 +4,7 @@ import type {QuantConfig, QuantSignal} from './strategies';
 export type PrimaryRiskReceipt = {signal:QuantSignal;environment:string;result:any};
 
 export function alignShadowRisk(signal:QuantSignal, config:QuantConfig, receipt:PrimaryRiskReceipt|undefined, environment:string) {
-  const independent=(reason:string)=>({config,evidence:{version:1,status:'independent' as const,matchedFills:false,reason}});
+  const independent=(reason:string)=>({config,marginCap:config.marginUsdt,evidence:{version:1,status:'independent' as const,matchedFills:false,reason}});
   if(!receipt)return independent('本批主执行没有已确认成交');
   if(receipt.environment!==environment || JSON.stringify(receipt.signal)!==JSON.stringify(signal))
     return independent('候选或交易环境不匹配');
@@ -15,7 +15,8 @@ export function alignShadowRisk(signal:QuantSignal, config:QuantConfig, receipt:
     fill.budget?.leverage!==leverage || !Number.isFinite(fill.fill?.quantity) || fill.fill.quantity<=0 ||
     !Number.isFinite(fill.fill?.price) || fill.fill.price<=0)
     return independent('主执行成交风险凭据不可核验');
-  return {config:{...config,leverage:Math.min(config.leverage,leverage),marginUsdt:Math.min(config.marginUsdt,margin)},
+  // Keep the configured allocation base. The primary fill is already scaled and rounded.
+  return {config:{...config,leverage:Math.min(config.leverage,leverage)},marginCap:Math.min(config.marginUsdt,margin),
     evidence:{version:1,status:'primary_risk_capped' as const,matchedFills:false,reason:'仅对齐已成交杠杆与保证金上限；影子行情和撮合独立',
       primaryOrderId:String(result.orderId),primaryLeverage:leverage,primaryMarginUsdt:margin}};
 }

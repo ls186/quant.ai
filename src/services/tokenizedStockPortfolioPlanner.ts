@@ -1,11 +1,13 @@
 import { proxyMessages, proxyStopBlock, readProxyStops } from "./equityProxyCooldown";
-import { XSEC_RANKS_PER_SIDE, balancedXsecSize, completeXsec, priceXsec, repriceXsecPassiveRetry, xsecBatch, matchesXsecBatch, xsecPeerMargin, xsecBalance, xsecEntryBlock, unmatchedXsecOrder, type XsecLeg } from "./xsecExecution";
+import { XSEC_RANKS_PER_SIDE, balancedXsecSize, completeXsec, priceXsec, xsecBatch, matchesXsecBatch, xsecPeerMargin, xsecBalance, xsecEntryBlock, unmatchedXsecOrder, type XsecLeg } from "./xsecExecution";
 import {verifiedEquity} from "./tokenizedStockContractUniverse";
 import {alignedProxy,createEquitySupply,fullSample,publishSupply,tradingWindow,type SupplyReport} from "../marketDiscovery/equitySupply";
 import {withConsumer} from "../marketDiscovery/cost";
 import {MAX_EXCHANGE_CLOCK_SKEW_MS} from "../marketDiscovery/quality";
 import { equityUniverse } from "../marketDiscovery/universeService";
 import { readPolicy } from "../system/instrumentPolicy";
+import { withRuntimeConfigSnapshot } from "../utils/runtimeConfig";
+import { riskConfigRevision } from "../quant/riskConfigRevision";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { createClient } from "../database/runtimeClient";
@@ -236,6 +238,7 @@ export interface UsEquityRestingOrderReview {
 
 export interface UsEquityPortfolioSnapshot {
 	discovery?:SupplyReport;
+	xsecPolicy?: Pick<SupplyReport, "scope" | "revision" | "mode">;
 	xsecTargets?: XsecLeg[];
 	xsecCapacity?: ReturnType<typeof xsecCapacity>;
 	cycleId: string;
@@ -1818,6 +1821,10 @@ export async function captureUsEquityPortfolioSnapshot(options: {
 	if(discovery)publishSupply(discovery);
 	return {
 		discovery, xsecTargets, ...(capacity ? {xsecCapacity:capacity} : {}),
+		// Manual watchlists have no discovery report. Pin their policy for a possible retry too.
+		...(!discovery && policy && xsecTargets.length ? {
+			xsecPolicy: {scope: policy.scope, revision: policy.revision, mode: policy.equityDiscoveryMode ?? "off"},
+		} : {}),
 		cycleId,
 		asOf: nowMs,
 		asOfIso,
@@ -2611,14 +2618,19 @@ export async function runUsEquityPortfolioCycle(options: {
 		}
 	}
 
-	const validSupply=async()=>{
-		const report=snapshot.discovery;
-		if(report?.mode!=="authorized")return true;
-		const p=await readPolicy("tokenized_equity_derivative").catch(()=>null);
-		const latest=await getTokenizedStockContractSettings().catch(()=>null);
-		if(options.nowMs===undefined&&report.window.closing&&!tradingWindow(Date.now()).closing)return false;
-		if(!latest?.enabled||latest.executionMode!==settings.executionMode||JSON.stringify(latest.enabledStrategies)!==JSON.stringify(settings.enabledStrategies))return false;
-		return p?.scope===report.scope&&p.revision===report.revision&&p.equityDiscoveryMode==="authorized";
+	const validSupply = async (retry = false) => {
+		const report = snapshot.discovery;
+		if (!retry && report?.mode !== "authorized") return true;
+		const expected = report ?? snapshot.xsecPolicy;
+		if (!expected) return false;
+		const p = await readPolicy("tokenized_equity_derivative", settings.executionMode).catch(() => null);
+		const latest = await getTokenizedStockContractSettings().catch(() => null);
+		if (options.nowMs === undefined && report?.window.closing && !tradingWindow(Date.now()).closing) return false;
+		if (!latest?.enabled || latest.executionMode !== settings.executionMode ||
+			JSON.stringify(latest.enabledStrategies) !== JSON.stringify(settings.enabledStrategies)) return false;
+		if (retry && (!latest.restingLimitEnabled || !latest.enabledStrategies.includes("xsec_momentum") ||
+			JSON.stringify(latest) !== JSON.stringify(settings))) return false;
+		return p?.scope === expected.scope && p.revision === expected.revision && (p.equityDiscoveryMode ?? "off") === expected.mode;
 	};
 	// A cancellation can race a fill. A stale model decision cannot spend its proceeds.
 	let cancellationChangedBook = false;
@@ -2738,72 +2750,30 @@ export async function runUsEquityPortfolioCycle(options: {
 				placeOpts: Parameters<typeof placeTokenizedStockRestingOrder>[1],
 			) => {
 				const firstRes = await placeTokenizedStockRestingOrder(placeInput, placeOpts);
-				if (
-					firstRes.success ||
-					placeInput.strategy !== "xsec_momentum" ||
-					!leg.xsecQuote?.valid ||
-					(firstRes.reasonCode !== "post_only_would_cross" && firstRes.reasonCode !== "post_only_rejected")
-				) {
+				const rejected = firstRes.rejectedXsec;
+				const policy = snapshot.discovery ?? snapshot.xsecPolicy;
+				if (firstRes.success || firstRes.reasonCode !== "post_only_would_cross" ||
+					placeInput.strategy !== "xsec_momentum" || !leg.xsecQuote?.valid || !rejected || !policy)
+					return firstRes;
+
+				// Recheck without the runtime cache. Never turn a revoked authorization or
+				// a terminal zero-fill of unknown cause into a second order.
+				const runtimeRevision = riskConfigRevision();
+				const approval = await withRuntimeConfigSnapshot(() => validSupply(true), dbClient).catch(() => null);
+				if (!approval?.value || runtimeRevision !== riskConfigRevision()) {
+					proposal.rejectedReasons.push("policy_changed:select");
 					return firstRes;
 				}
-				const quoteClient = (options.client as ExecutionClient | undefined) ??
-					(settings.executionMode !== "dry_run" ? createExchangeClientForExecutionMode(settings.executionMode) : undefined);
-				if (!quoteClient) return firstRes;
-				const [bookRaw, infoRaw] = await Promise.all([
-					quoteClient.getOrderBook?.(leg.contract, 5).catch(() => null),
-					quoteClient.getContractInfo?.(leg.contract).catch(() => null),
-				]);
-				const bookObj = bookRaw as any;
-				let bid = Number(bookObj?.bids?.[0]?.p ?? bookObj?.bids?.[0]?.[0]);
-				let ask = Number(bookObj?.asks?.[0]?.p ?? bookObj?.asks?.[0]?.[0]);
-				let price = bid > 0 && ask >= bid ? (bid + ask) / 2 : 0;
-				if (!(bid > 0 && ask > bid)) {
-					const tk = (await quoteClient.getFuturesTicker?.(leg.contract).catch(() => null)) as any;
-					bid = Number(tk?.bid ?? tk?.highestBid ?? tk?.bidPrice);
-					ask = Number(tk?.ask ?? tk?.lowestAsk ?? tk?.askPrice);
-					price = Number(tk?.price ?? tk?.last ?? tk?.markPrice ?? (bid > 0 && ask >= bid ? (bid + ask) / 2 : 0));
-				}
-				const tick = Number((infoRaw as any)?.priceTick ?? (infoRaw as any)?.tickSize ?? (infoRaw as any)?.price_tick ?? (infoRaw as any)?.orderPriceRound);
-				if (!(bid > 0 && ask > bid && price > 0 && tick > 0)) return firstRes;
-				const repriced = repriceXsecPassiveRetry(
-					{
-						price: leg.xsecQuote.signalRefPrice,
-						side: leg.side,
-						stopLoss: leg.xsecQuote.stopLoss,
-						takeProfit: leg.xsecQuote.takeProfit,
+				return placeTokenizedStockRestingOrder(placeInput, {
+					...placeOpts,
+					xsecRetry: {
+						...rejected,
+						quantity: Math.min(rejected.quantity, leg.budget.quantity),
+						riskUsd: Math.min(rejected.riskUsd, leg.budget.riskUsd),
+						scope: policy.scope, revision: policy.revision, mode: policy.mode,
+						executionMode: settings.executionMode, runtimeDigest: approval.digest, runtimeRevision,
 					},
-					{ bid, ask, price },
-					tick,
-					settings.restingMaxDistancePct,
-					1,
-				);
-				if (!repriced) return firstRes;
-				logger.info(
-					{
-						symbol: leg.symbol,
-						side: leg.side,
-						oldLimit: placeInput.limitPrice,
-						newLimit: repriced.suggestedLimitPrice,
-						reasonCode: firstRes.reasonCode,
-					},
-					"美股横截面 GTX 被动拒单，按最新盘口退避 1 tick 重挂一次",
-				);
-				return placeTokenizedStockRestingOrder(
-					{
-						...placeInput,
-						limitPrice: repriced.suggestedLimitPrice,
-						stopLoss: repriced.stopLoss,
-						takeProfit: repriced.takeProfit,
-						invalidationPrice: repriced.stopLoss,
-						market: {
-							...placeInput.market,
-							price,
-							bid,
-							ask,
-						},
-					},
-					placeOpts,
-				);
+				});
 			};
 			if (proposal.plan.select.execution === "limit" && proposal.plan.select.limitPrice) {
 				const restingStopLoss = candidate.quantSignal?.limitStopLoss ?? candidate.stopLoss;

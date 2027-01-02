@@ -1,4 +1,4 @@
-import { insideXsecProtection, priceXsec, type XsecBounds } from "./xsecExecution";
+import { insideXsecProtection, priceXsec, repriceXsecPassiveRetry, type XsecBounds } from "./xsecExecution";
 import { closingOrderDeadline } from "../marketDiscovery/equitySupply";
 import { assertDispatchOpen, finalAuthorization, type LocalCheck } from "./dispatchSafety";
 import { assertConditionalRiskClear } from "./conditionalRisk";
@@ -23,6 +23,7 @@ import { calculateCloseSizePlan } from "../utils/closeSizePlan";
 import { validateExchangePositions } from "../utils/positionStateUtils";
 import { captureTradeExecutionState, isPositionSnapshotCurrent, tryAcquirePositionReconciliation, tryAcquireTradeExecution } from "../utils/tradeExecutionLock";
 import { assertRuntimeConfigSnapshot, getRuntimeString, getRuntimeStringUncached, withRuntimeConfigSnapshot } from "../utils/runtimeConfig";
+import { riskConfigRevision } from "../quant/riskConfigRevision";
 import { latchAccountHalt, assertAccountRiskIncreaseAllowed, effectiveAccountSafetyMode, getAccountHalt, inspectAndApplyAccountSafety, isFreshVerifiedLiveAccountRisk, isVerifiedAccountDrawdownBlocked, type AccountSafetyInput, type LiveAccountRisk } from "./accountSafety";
 import { evaluateCurrentEventRisk } from "./eventRiskOverlay";
 import { acquireAdmission, type Admission } from "../portfolio/admission";
@@ -321,7 +322,25 @@ export interface TokenizedStockRestingOrderInput {
 	pauseAutoManage?: boolean;
 }
 
+type XsecRejectedLimits = {
+	quantity: number;
+	marginUsdt: number;
+	riskUsd: number;
+	stopLoss: number;
+	takeProfit: number;
+};
+
+type XsecRetry = XsecRejectedLimits & {
+	executionMode: TokenizedStockContractExecutionMode;
+	scope: string;
+	revision: number;
+	mode: string;
+	runtimeDigest: string;
+	runtimeRevision: string;
+};
+
 export interface TokenizedStockRestingOrderResult {
+	rejectedXsec?: XsecRejectedLimits;
  state?:string; intentId?:string;
 	success: boolean;
 	dryRun?: boolean;
@@ -3816,13 +3835,37 @@ async function cancelAndFinalizeTokenizedRestingOrder(
 	return { status: finalStatus, settled: false };
 }
 
+// Match priceXsec's decimal precision. Equal tick distances such as
+// 99.96 - 90.95 and 99.95 - 90.94 must give the same retry risk per unit.
+function xsecRetryDistance(price: number, stop: number) {
+	return Number(Math.abs(price - stop).toPrecision(14));
+}
+
+// Called within the existing final dispatch transaction on every beforeSend,
+// including the adapter callback after any rate-limit wait.
+async function assertXsecRetryAuthorized(reader: Parameters<LocalCheck>[0], retry: XsecRetry) {
+	try {
+		const { loadPolicy } = await import("../system/instrumentPolicy");
+		const policy = await loadPolicy(reader, "tokenized_equity_derivative", retry.executionMode);
+		await assertRuntimeConfigSnapshot(retry.runtimeDigest, reader);
+		if (policy.scope === retry.scope && policy.revision === retry.revision &&
+			(policy.equityDiscoveryMode ?? "off") === retry.mode) return;
+	} catch {
+		// No verified policy means no second submission.
+	}
+	throw new OrderNotSubmittedError("equity_policy_changed");
+}
+
 export async function placeTokenizedStockRestingOrder(
 	input: TokenizedStockRestingOrderInput,
-	options: { client?: ExecutionClient; nowMs?: number; entryWindow?: EquityEntryWindow; peerMarginUsdt?: number } = {},
+	options: { client?: ExecutionClient; nowMs?: number; entryWindow?: EquityEntryWindow; peerMarginUsdt?: number; xsecRetry?: XsecRetry } = {},
 ): Promise<TokenizedStockRestingOrderResult> {
 	await ensureStorage();
 	const nowMs = options.nowMs ?? Date.now();
 	const settings = await getTokenizedStockContractSettings();
+	if (options.xsecRetry && (settings.executionMode !== options.xsecRetry.executionMode ||
+		settings.executionMode === "dry_run" || !settings.enabled || !settings.enabledStrategies.includes("xsec_momentum")))
+		return { success: false, reasonCode: "equity_policy_changed", message: "决策条件已变化" };
 	if (!settings.restingLimitEnabled && !input.bypassRestingEnabledGate) {
 		return {
 			success: false,
@@ -3906,7 +3949,8 @@ export async function placeTokenizedStockRestingOrder(
 		}
 
 		const rules = readContractQuantityRules(contractInfo, "limit");
-		const tick = safeNumber(contractInfo?.priceTick ?? contractInfo?.tickSize ?? contractInfo?.price_tick ?? 0.01, 0.01);
+		const fallbackTick = options.xsecRetry ? 0 : 0.01;
+		const tick = safeNumber(contractInfo?.priceTick ?? contractInfo?.tickSize ?? contractInfo?.price_tick ?? fallbackTick, fallbackTick);
 		const minNotional = contractNumber(contractInfo?.minNotional ?? 5);
 
 		const quoteStartedAt = Date.now();
@@ -3931,9 +3975,21 @@ export async function placeTokenizedStockRestingOrder(
 
 		// Refresh the same daily setup against the execution quote, including secondary legs.
 		const bounds = input.strategy === "xsec_momentum" ? input.xsecBounds : undefined;
-		const fresh = bounds && priceXsec({ ...bounds, side, price: bounds.signalRefPrice },
-			{bid, ask, price: market.price}, tick, settings.restingMaxDistancePct, true);
-		if (bounds && (!fresh || !insideXsecProtection(side, {bid, ask, price: market.price}, stopLossRaw, takeProfitRaw ?? 0))) {
+		const retry = options.xsecRetry;
+		const target = bounds && { ...bounds, side, price: bounds.signalRefPrice };
+		const quote = {bid, ask, price: market.price};
+		const fresh = target && (retry
+			? repriceXsecPassiveRetry(target, quote, tick, settings.restingMaxDistancePct)
+			: priceXsec(target, quote, tick, settings.restingMaxDistancePct, true));
+		const invalidationRaw = toOptionalPositive(input.invalidationPrice);
+		// The retry must still be inside the decision and the rejected order's boundaries.
+		const retryStop = retry && (side === "long" ? Math.max : Math.min)(
+			stopLossRaw, invalidationRaw ?? stopLossRaw, retry.stopLoss);
+		const retryTake = retry && (side === "long" ? Math.min : Math.max)(takeProfitRaw ?? 0, retry.takeProfit);
+		if ((bounds && (!fresh || !insideXsecProtection(side, quote, stopLossRaw, takeProfitRaw ?? 0))) ||
+			(retry && (!fresh || !retryStop || !retryTake ||
+				!insideXsecProtection(side, quote, retryStop, retryTake) ||
+				!insideXsecProtection(side, {...quote, price: fresh.price}, retryStop, retryTake)))) {
 			return { success: false, reasonCode: "equity_price_changed", message: "横截面挂单已越过保护价或盘口无效" };
 		}
 		const alignedLimit = fresh ? fresh.price : tick > 0 ? alignOrderPrice(limitPriceRaw, tick, side === "long" ? "down" : "up") : limitPriceRaw;
@@ -4006,10 +4062,15 @@ export async function placeTokenizedStockRestingOrder(
 		}
 
 		// Repricing must not increase the planned risk or margin.
-		const plannedRisk = marginUsdt * leverage * Math.abs(limitPriceRaw - stopLossRaw) / limitPriceRaw;
+		const plannedDistance = retry ? xsecRetryDistance(limitPriceRaw, stopLossRaw) : Math.abs(limitPriceRaw - stopLossRaw);
+		const stopDistance = retry ? xsecRetryDistance(alignedLimit, alignedStop) : Math.abs(alignedLimit - alignedStop);
+		const plannedRisk = marginUsdt * leverage * plannedDistance / limitPriceRaw;
+		const marginLimit = retry ? Math.min(marginUsdt, retry.marginUsdt) : marginUsdt;
+		const riskLimit = retry ? Math.min(plannedRisk, retry.riskUsd) : plannedRisk;
 		const quantity = floorOrderQuantity(
-			Math.min((marginUsdt * leverage) / (rules.multiplier * alignedLimit),
-				fresh ? plannedRisk / (rules.multiplier * Math.abs(alignedLimit - alignedStop)) : Infinity),
+			Math.min((marginLimit * leverage) / (rules.multiplier * alignedLimit),
+				fresh ? riskLimit / (rules.multiplier * stopDistance) : Infinity,
+				retry?.quantity ?? Infinity),
 			rules.step,
 			rules.max,
 		);
@@ -4039,8 +4100,9 @@ export async function placeTokenizedStockRestingOrder(
 		const expiresAt = new Date(expiresMs).toISOString();
 		const ttlMinutes = Math.ceil((expiresMs - nowMs) / 60_000);
 		const stopDistanceRatio = Math.abs(alignedLimit - alignedStop) / alignedLimit;
-		const invalidationRaw = toOptionalPositive(input.invalidationPrice);
-		const invalidationPrice = fresh ? alignedStop : invalidationRaw ?? alignedStop;
+		const invalidationPrice = retryStop
+			? (side === "long" ? Math.max : Math.min)(retryStop, alignedStop)
+			: fresh ? alignedStop : invalidationRaw ?? alignedStop;
 		const runawayPct = Math.max(0.025, Math.min(0.06, stopDistanceRatio * 1.5));
 		const runawayBase =
 			side === "long" ? Math.max(ask, alignedLimit) : Math.min(bid, alignedLimit);
@@ -4177,8 +4239,15 @@ export async function placeTokenizedStockRestingOrder(
 				if (block) throw new OrderNotSubmittedError(block);
 			}
 			await finalAuthorization(dbClient, envObj.id, normalized.symbol, verifyTerminals, admission!, {
-				stockMode: execMode, stockCapacity: checkEquityCapacity(normalized.contract, clientOrderId, options.peerMarginUsdt),
+				stockMode: execMode,
+				stockCapacity: async reader => {
+					await checkEquityCapacity(normalized.contract, clientOrderId, options.peerMarginUsdt)(reader);
+					if (retry) await assertXsecRetryAuthorized(reader, retry);
+				},
 			})();
+			// Local overrides can change without touching the database digest.
+			if (retry && riskConfigRevision() !== retry.runtimeRevision)
+				throw new OrderNotSubmittedError("equity_policy_changed");
 			checkWindow();
 		};
 		try {
@@ -4243,9 +4312,9 @@ export async function placeTokenizedStockRestingOrder(
 			};
 		} catch (error) {
 			const rawMsg = message(error);
-			const isPostOnlyCross =
+			const isPostOnlyCross = attempted &&
 				(error instanceof OrderNotSubmittedError || /failed:\s*400\b/.test(rawMsg)) &&
-				rawMsg.includes("-5022");
+				/\(code -5022\)/.test(rawMsg);
 			const isDefiniteExchangeReject =
 				error instanceof OrderNotSubmittedError ||
 
@@ -4264,9 +4333,16 @@ export async function placeTokenizedStockRestingOrder(
                 return {
 					success: false,
 					reasonCode: "post_only_would_cross",
+					...(bounds && !retry && alignedTp ? {rejectedXsec: {
+						quantity, marginUsdt: notionalUsdt / leverage,
+						riskUsd: quantity * rules.multiplier * xsecRetryDistance(alignedLimit, alignedStop),
+						stopLoss: alignedStop, takeProfit: alignedTp,
+					}} : {}),
 					message: `挂单价 ${alignedLimit} 将立即吃单被币安 Post-Only(-5022) 拒绝，未成交；保持观望不追单。`,
 				};
 			}
+			if (error instanceof OrderNotSubmittedError && rawMsg === "equity_policy_changed")
+				return { success: false, state: "rejected", reasonCode: rawMsg, message: "决策条件已变化" };
 			if (error instanceof OrderNotSubmittedError && rawMsg === "max_concurrent_resting_orders")
 				return { success: false, state: "rejected", reasonCode: rawMsg, message: "美股永续活动开仓挂单已达挂单上限" };
 			if (error instanceof OrderNotSubmittedError && rawMsg === "duplicate_symbol_resting_order")

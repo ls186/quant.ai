@@ -1,6 +1,7 @@
 import type { CompatibilityInput } from "./entryCompatibility";
 import { evaluateEntryCompatibility } from "./entryCompatibility";
 import type { QuantAllocation } from "./portfolio";
+import { updateEntrySizing } from "../services/entryRiskSizing";
 import type { QuantConfig } from "./strategies";
 import { assertQuantLeverage } from "./leverage";
 import { quantFilledStopRisk } from "./entryPlan";
@@ -15,30 +16,40 @@ export function clampQuantAllocation(
   maxMargin: number,
   maxRiskBudget: number,
   leverage: number,
+  execution: QuantConfig["execution"] = "paper",
 ): QuantAllocation {
-  const margin = Math.max(0, Math.min(allocation.margin, maxMargin));
-  const riskBudget = Math.max(0, Math.min(allocation.riskBudget, maxRiskBudget));
-  if (margin >= allocation.margin - 1e-12 && riskBudget >= allocation.riskBudget - 1e-12) {
-    return allocation;
-  }
-  const ratio = allocation.margin > 0 ? margin / allocation.margin : 0;
+  // Live and testnet use their own final quote, contract sizing and fill-risk
+  // checks in tradeExecution. Keep their provisional estimate unchanged.
+  const paper = execution === "paper";
+  const report = paper ? allocation.sizing : undefined;
+  const riskBudget = Math.max(0, Math.min(allocation.riskBudget, maxRiskBudget, report?.approvedRiskUsdt ?? Infinity));
+  const marginCap = Math.max(0, Math.min(allocation.margin, maxMargin));
+  const tolerance = paper ? 0 : 1e-12;
+  if (marginCap >= allocation.margin - tolerance && riskBudget >= allocation.riskBudget - tolerance &&
+      (!report || report.approvedRiskUsdt === riskBudget)) return allocation;
+
+  // A tighter loss limit can bind even when the earlier margin cap does not.
+  // Scale from this quote's estimated loss, never from an unused risk allowance.
+  const loss = report?.estimatedLoss ?? allocation.risk;
+  const margin = paper && loss > riskBudget
+    ? Math.min(marginCap, allocation.margin * (riskBudget / loss)) : marginCap;
+  const sizing = report && {...report, approvedRiskUsdt: riskBudget, steps: [...report.steps]};
+  if (sizing) updateEntrySizing(sizing, margin, leverage, "可用预算已变化");
   return {
-    ...allocation,
-    margin,
-    notional: margin * leverage,
-    risk: allocation.risk * ratio,
-    riskBudget,
+    ...allocation, margin, notional: margin * leverage, riskBudget,
+    risk: sizing?.estimatedLoss ?? (allocation.margin > 0 ? allocation.risk * (margin / allocation.margin) : 0),
+    ...(sizing ? {sizing} : {}),
   };
 }
 
 /** Enumerate only downward. Every candidate is independently allocated; never compensate with extra margin. */
-export async function selectCompatibleLeverage(input: CompatibilityInput, instrument: unknown,
+export async function selectCompatibleLeverage(input: CompatibilityInput & {marginCap?: number}, instrument: unknown,
   allocate: (config: QuantConfig) => Promise<QuantAllocation>, assertCurrent: () => void = () => {}) {
   if(!Number.isInteger(input.leverage)||input.leverage<1||input.leverage>125||input.config.leverage!==input.leverage)
     throw new Error("降杠杆原始配置无效");
   assertCurrent();
   const originalAllocation=await allocate({...input.config});
-  const originalMarginLimit=Math.min(input.config.marginUsdt,originalAllocation.margin);
+  const originalMarginLimit=Math.min(input.config.marginUsdt, originalAllocation.margin, input.marginCap ?? Infinity);
   const originalRiskLimit=Math.min(input.config.maxTradeLossUsdt,originalAllocation.riskBudget);
   if(!Number.isFinite(originalMarginLimit)||originalMarginLimit<=0||!Number.isFinite(originalRiskLimit)||originalRiskLimit<=0)
     throw new Error("降杠杆不能绕过原始组合预算拒绝");
@@ -61,10 +72,11 @@ export async function selectCompatibleLeverage(input: CompatibilityInput, instru
       assertCurrent();
       if(!Number.isFinite(rawAllocation.margin)||rawAllocation.margin<=0||rawAllocation.margin>input.config.marginUsdt+1e-8||
         !Number.isFinite(rawAllocation.riskBudget)||rawAllocation.riskBudget<=0)throw new Error("候选组合分配不可核验或超出原保证金上限");
-      const allocation=clampQuantAllocation(rawAllocation,originalMarginLimit,originalRiskLimit,leverage);
+      const allocation=clampQuantAllocation(rawAllocation,originalMarginLimit,originalRiskLimit,leverage,input.config.execution);
       const approved={...compatConfig,marginUsdt:Math.min(originalMarginLimit,allocation.margin),
         maxTradeLossUsdt:Math.min(originalRiskLimit,allocation.riskBudget)};
-      const sizing=sizeQuantSimulation(instrument,input.entry,approved.marginUsdt,leverage);
+      const sizing=sizeQuantSimulation(instrument,input.entry,approved.marginUsdt,leverage,
+        input.config.execution === "paper" ? input.marginCap : undefined);
       if(quantFilledStopRisk(input.signal,approved,input.entry,sizing.quantity)>approved.maxTradeLossUsdt+1e-8)
         throw new Error("候选数量舍入后超过单笔风险预算");
       candidates.push({leverage,accepted:true,reason:"兼容与候选预算复核通过；仍需执行层重新确认",compatibility,allocation,sizing});
