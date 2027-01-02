@@ -49,12 +49,22 @@ export type HoldingFundingCost = {
 	level: "normal" | "warning" | "critical";
 };
 
+export type HoldingMomentumDecay = {
+	stage: "fading" | "stalled";
+	heldHours: number;
+	unrealizedR: number;
+	adverse4h: boolean;
+};
+
 export type HoldingProfitControls = {
 	unrealizedR: number;
 	heldHours?: number;
 	canProfitReduce: boolean;
 	canProfitClose: boolean;
 	canFundingClose?: boolean;
+	canDecayReduce?: boolean;
+	canDecayClose?: boolean;
+	momentumDecay?: HoldingMomentumDecay;
 	stopTargets: StopTightenTarget[];
 	addOption?: HoldingAddOption;
 };
@@ -766,6 +776,27 @@ export async function buildPortfolioSnapshot(
 						p.notional * 0.25 >= 6 &&
 						p.notional * 0.75 >= 10;
 					const canProfitClose = unrealizedR >= knobs.profitCloseMinR;
+					const adverseOrFlat4h = adverse4h || sign * f.return4h <= 0;
+					// 持仓入场后长期未走出正向动能或持续逆向失血时，解锁受控减仓/平仓权，避免被迫连续 HOLD 坐等打满止损
+					const canDecayReduce =
+						reduceEligible &&
+						((heldMs >= 4 * hour && unrealizedR <= -0.25 && adverseOrFlat4h) ||
+							(heldMs >= 8 * hour && unrealizedR <= 0.15 && sign * f.return4h < 0));
+					const canDecayClose =
+						(heldMs >= 6 * hour && unrealizedR <= -0.45 && adverseOrFlat4h) ||
+						(heldMs >= 12 * hour && unrealizedR <= -0.2 && adverseOrFlat4h) ||
+						(rawWeakening && !reduceEligible && unrealizedR <= -0.35);
+					const momentumDecay: HoldingMomentumDecay | undefined =
+						canDecayClose || canDecayReduce
+							? {
+									stage: canDecayClose ? "stalled" : "fading",
+									heldHours: Number.isFinite(heldMs)
+										? Number((heldMs / hour).toFixed(2))
+										: 0,
+									unrealizedR: Number(unrealizedR.toFixed(3)),
+									adverse4h,
+								}
+							: undefined;
 
 					const stopTargets: StopTightenTarget[] = [];
 					if (
@@ -896,6 +927,9 @@ export async function buildPortfolioSnapshot(
 						canProfitReduce,
 						canProfitClose,
 						...(canFundingClose ? { canFundingClose: true } : {}),
+						...(canDecayReduce ? { canDecayReduce: true } : {}),
+						...(canDecayClose ? { canDecayClose: true } : {}),
+						...(momentumDecay ? { momentumDecay } : {}),
 						stopTargets,
 						...(addOption ? { addOption } : {}),
 					};

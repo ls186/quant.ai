@@ -63,7 +63,7 @@
         settled:'已结清', released:'已释放', uncertain:'待核验', rejected:'已拒绝',
         reviewed:'已评估', shadow:'影子模式', reviewing:'评估中', check_required:'待核验',
         expired:'已过期', protected:'止损已核验', closed_after_fill:'成交后已平仓', unfilled:'未成交',
-        no_eligible_entry:'无合格候选', execution_market_gate:'行情拦截',
+        no_eligible_entry:'无合格候选', no_actionable_review:'持仓正常免调模型', portfolio_momentum_decay:'持仓动量衰退退出', execution_market_gate:'行情拦截',
         budget_changed:'可用预算已变化', request_changed:'订单参数已变化', price_changed:'报价已变化',
         stale_account:'账户快照已过期', stale_plan:'组合计划已过期', book_changed:'持仓或预留已变化',
         event_blocked:'事件风控拦截', strategy_changed:'决策条件已变化', lease_required:'调度授权失效',

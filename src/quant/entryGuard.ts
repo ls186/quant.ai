@@ -53,6 +53,28 @@ export function isLiquidityRejection(code: string) {
   return code === "scanner_execution_depth" || code === "scanner_execution_spread" || code === "scanner_execution_price_gap";
 }
 
+export const QUANT_PAPER_DYNAMIC_DEPTH_MIN_USDT = 30_000;
+export const QUANT_PAPER_DYNAMIC_DEPTH_NOTIONAL_MULT = 50;
+
+/**
+ * Live and testnet always enforce the exact configured minDepthUsdt.
+ * For paper evaluation, when explicitly enabled (QUANT_PAPER_DYNAMIC_DEPTH_FLOOR=true),
+ * scale the 10bps depth floor proportionally to simulated trade notional (min 30,000 USDT,
+ * never higher than config.minDepthUsdt) so liquid mid-caps with tight spreads are not starved.
+ */
+export function effectiveQuantMinDepthUsdt(
+  config: Pick<QuantConfig, "execution" | "minDepthUsdt" | "marginUsdt" | "leverage">,
+  dynamicPaperFloor = false,
+): number {
+  if (config.execution !== "paper" || !dynamicPaperFloor) return config.minDepthUsdt;
+  const notional = Math.max(0, Number(config.marginUsdt) * Number(config.leverage));
+  const dynamicFloor = Math.max(
+    QUANT_PAPER_DYNAMIC_DEPTH_MIN_USDT,
+    Math.ceil(notional * QUANT_PAPER_DYNAMIC_DEPTH_NOTIONAL_MULT),
+  );
+  return Math.min(config.minDepthUsdt, dynamicFloor);
+}
+
 export function liquidityMessage(
   book: { spreadBps?: number; depthUsdt?: number; deviationBps?: number; maxDeviationBps?: number;
     sampling: { levels: number; windowEdgeReached: boolean } },

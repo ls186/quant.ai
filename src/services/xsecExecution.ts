@@ -38,6 +38,42 @@ export function priceXsec<T extends Pick<CrossSectionalTarget, "price" | "side" 
 	return { ...target, price: entry, suggestedLimitPrice: limit, stopLoss: stop, takeProfit: take };
 }
 
+/**
+ * Re-price an xsec_momentum Post-Only (GTX) leg after a definite zero-fill cross/rejection (-5022 / expired),
+ * stepping `extraTicks` (1..3) further into the passive side of a freshly read quote while preserving
+ * the original xsec protection bounds, max distance cap, and strict non-crossing inequality.
+ */
+export function repriceXsecPassiveRetry<T extends Pick<CrossSectionalTarget, "price" | "side" | "stopLoss" | "takeProfit">>(
+	target: T,
+	quote: Quote,
+	tick: number,
+	maxPct: number,
+	extraTicks = 1,
+) {
+	if (!Number.isInteger(extraTicks) || extraTicks < 1 || extraTicks > 3) return null;
+	const repriced = priceXsec(target, quote, tick, maxPct, true);
+	if (!repriced) return null;
+	const long = target.side === "long";
+	const rawStepped = Number((repriced.suggestedLimitPrice + (long ? -extraTicks : extraTicks) * tick).toPrecision(14));
+	if (!(rawStepped >= tick)) return null;
+	const steppedLimit = alignOrderPrice(rawStepped, tick, long ? "down" : "up");
+	const book = long ? quote.bid : quote.ask;
+	const distance = Math.abs(steppedLimit - book) / book;
+	if (!(distance * 100 <= maxPct) || (long ? steppedLimit >= quote.ask : steppedLimit <= quote.bid)) return null;
+	const rawStop = Number((steppedLimit + (target.stopLoss - target.price)).toPrecision(14));
+	const rawTake = Number((steppedLimit + (target.takeProfit - target.price)).toPrecision(14));
+	if (Math.min(rawStop, rawTake) < tick) return null;
+	const stop = alignOrderPrice(rawStop, tick, long ? "down" : "up");
+	const take = alignOrderPrice(rawTake, tick, long ? "up" : "down");
+	if (
+		!insideXsecProtection(target.side, quote, stop, take) ||
+		!(long ? stop < steppedLimit && steppedLimit < take && steppedLimit > target.stopLoss : take < steppedLimit && steppedLimit < stop && steppedLimit < target.stopLoss)
+	) {
+		return null;
+	}
+	return { ...repriced, price: steppedLimit, suggestedLimitPrice: steppedLimit, stopLoss: stop, takeProfit: take };
+}
+
 export type XsecFill = XsecLeg & {quantity: number; requested: number};
 
 function fullLeg(p: XsecFill) {

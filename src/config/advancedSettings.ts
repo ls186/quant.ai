@@ -115,6 +115,7 @@ export const ADVANCED_SETTINGS: AdvancedSetting[] = [
   n("quantTuning", "QUANT_RANGE_MAKER_TTL_SECONDS", "震荡反转被动 Maker 等待超时（秒）", 180, 30, 300, "仅开启被动 Maker(GTX) 入场时生效：挂单等待成交的最长时间，超时自动撤单并按实际部分成交数量记账与挂止损；建议 120–180 秒。"),
   b("quantTuning", "QUANT_RANGE_PURE_EXIT_ENABLED", "震荡反转使用纯目标/硬止损/限时退出（免提前移动止盈截断）", true, "仅对带有冻结 QuantExitPolicy 的 multi_quant:range_reversion 持仓生效：跳过通用 scalp 早熟移动止盈与分批止盈，让仓位直达 2.6×ATR 目标、1.5×ATR 硬止损或 2h 限时退出（60 天三折回测净盈利提升 +81%）。不影响任何中长线/AI/趋势仓位。"),
   n("quantTuning", "QUANT_POST_SL_COOLDOWN_MINUTES", "量化同币同向止损后冷却（分钟，0=关闭）", 60, 0, 240, "同一币种同一方向发生亏损平仓/止损后，在冷却窗口内禁止立刻同向二次接单，避免单边急跌中连续接飞刀。60 天真实数据消融：净收益 +30.4%、PF 1.31→1.44、胜率 59.1%→60.9%。"),
+  b("quantTuning", "QUANT_PAPER_DYNAMIC_DEPTH_FLOOR", "15m 模拟盘动态 10bps 深度底线", false, "仅对 15m 模拟盘(paper)生效：将 10bps 盘口深度门槛按 max(30,000 USDT, 模拟名义金额×50) 且不超过配置 minDepthUsdt 动态适配，避免小仓模拟研究误拦低点差中盘主流币；实盘/测试网始终严格执行原 minDepthUsdt。"),
   b("llmResting", "LLM_RESTING_LIMIT_ORDER_ENABLED", "开放中长线 LLM 被动限价挂单（GTX）", false, "允许 AI 在扫描器中长线（medium_term / long_term）回调场景下直接挂 Post-Only(GTX) 被动限价单，后台每 5 秒追踪成交/自动补挂原生止损，超时、结构失效或价格踏空自动撤单。"),
   b("llmResting", "PORTFOLIO_OPTIONS_MACRO_ENABLED", "组合 AI 注入 BTC/ETH 公开期权宏观波动率背景", false, "免密钥只读拉取 Binance 欧式期权公开接口（3 分钟缓存，4 秒超时容错），将 BTC/ETH 最近到期日的 ATM IV、RR25 偏度、MaxPain、PCR 及 OI 墙作为宏观波动率参考写入组合快照。"),
   n("llmResting", "LLM_RESTING_LIMIT_MAX_TTL_MINUTES", "中长线 LLM 挂单最长有效时间（分钟）", 60, 10, 240, "仅开放中长线 LLM 挂单时生效：单笔挂单允许等待的最长分钟数，默认 60 分钟，超时自动撤单避免隔夜陈旧挂单接飞刀。"),

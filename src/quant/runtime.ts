@@ -24,7 +24,7 @@ import {assessCandidateExecution,assessCandidateQuantity,canTryNextValidationCan
 import {buildOpenOrderExecutionParams} from '../services/openOrderExecution';
 import {claimRankedCandidate} from './candidateClaim';
 import {setImmediate as yieldToEventLoop} from 'node:timers/promises';
-import { isLiquidityRejection, liquidityMessage, quantEntryDeviationLimits, quantInstrumentBlock, quantSignalTimingBlock } from "./entryGuard";
+import { effectiveQuantMinDepthUsdt, isLiquidityRejection, liquidityMessage, quantEntryDeviationLimits, quantInstrumentBlock, quantSignalTimingBlock } from "./entryGuard";
 import { observeTrendSlope } from './trendSlopeObservation';
 import {alignShadowRisk,type PrimaryRiskReceipt} from './shadowRiskAlignment';
 import { providerRetryAt } from "./aiProviderCooldown";
@@ -348,6 +348,9 @@ async function execute(s: QuantSignal, c: QuantConfig, id: string, entryAllowed:
   let allocationConfig: QuantConfig = c;
   let selectedMarginCap = c.marginUsdt;
   let selectedRiskCap = c.maxTradeLossUsdt;
+  const paperDynamicDepthFloor = c.execution === "paper" &&
+    (await getRuntimeString("QUANT_PAPER_DYNAMIC_DEPTH_FLOOR", process.env.QUANT_PAPER_DYNAMIC_DEPTH_FLOOR || "false")).trim().toLowerCase() === "true";
+  const effectiveMinDepthUsdt = effectiveQuantMinDepthUsdt(c, paperDynamicDepthFloor);
   const lowering = process.env.QUANT_AUTO_LOWER_LEVERAGE || "false";
   if(!["true","false"].includes(lowering))throw new Error("QUANT_AUTO_LOWER_LEVERAGE 必须为 true 或 false");
   if(lowering === "true") {
@@ -356,14 +359,14 @@ async function execute(s: QuantSignal, c: QuantConfig, id: string, entryAllowed:
     const assertSelection=()=>{assertEntry();if(revision!==riskConfigRevision()||source!==quantSimulationSource()||Date.now()-startedAt>15000||Date.now()>=s.expiresAt)throw new Error("降杠杆候选检查期间配置、行情来源或时效变化");};
     const client=c.execution==="paper"?createScannerMarketClient():createExchangeClient();
     const contract=`${s.symbol}_USDT`, instrument=await client.getContractInfo(contract);
-    const quote=await readEntryLiquidity(depth=>client.getOrderBook(contract,depth),s.entry,s.side,{...deviationLimits,maxSpreadBps:c.maxSpreadBps,minDepthUsdt:c.minDepthUsdt},Number(instrument.quantoMultiplier??instrument.quanto_multiplier));
+    const quote=await readEntryLiquidity(depth=>client.getOrderBook(contract,depth),s.entry,s.side,{...deviationLimits,maxSpreadBps:c.maxSpreadBps,minDepthUsdt:effectiveMinDepthUsdt},Number(instrument.quantoMultiplier??instrument.quanto_multiplier));
     if (!quote.allowed) {
-      const message = liquidityMessage(quote, s.side, { ...c, ...deviationLimits });
+      const message = liquidityMessage(quote, s.side, { ...c, ...deviationLimits, minDepthUsdt: effectiveMinDepthUsdt });
       if (!isLiquidityRejection(quote.reasonCode))
         throw new Error(message);
       await event(id, s.symbol, s.strategy, s.barClose, c.execution, "blocked", message,
         { signal: s, config: c, reasonCode: quote.reasonCode, quote,
-          limits: { ...deviationLimits, maxSpreadBps: c.maxSpreadBps, minDepthUsdt: c.minDepthUsdt } });
+          limits: { ...deviationLimits, maxSpreadBps: c.maxSpreadBps, minDepthUsdt: effectiveMinDepthUsdt } });
       return;
     }
     const {getStrategyParams,getTradingStrategy}=await import("../agents/tradingAgent");
@@ -403,7 +406,7 @@ async function execute(s: QuantSignal, c: QuantConfig, id: string, entryAllowed:
 	const marketClient = createScannerMarketClient(), contract = `${s.symbol}_USDT`;
 	const instrument = await marketClient.getContractInfo(contract);
 	const book = await readEntryLiquidity(depth=>marketClient.getOrderBook(contract,depth),s.entry,s.side,{
-		...deviationLimits,maxSpreadBps:c.maxSpreadBps,minDepthUsdt:c.minDepthUsdt,
+		...deviationLimits,maxSpreadBps:c.maxSpreadBps,minDepthUsdt:effectiveMinDepthUsdt,
 	},Number(instrument.quantoMultiplier ?? instrument.quanto_multiplier));
 	assertEntry();
 	const bid = Number(book.bid),
@@ -418,10 +421,10 @@ async function execute(s: QuantSignal, c: QuantConfig, id: string, entryAllowed:
 		ask <= bid
 	)
 		throw new Error("量化盘口数据不可核验");
-	if (spread > c.maxSpreadBps || executionDepth < c.minDepthUsdt) {
+	if (spread > c.maxSpreadBps || executionDepth < effectiveMinDepthUsdt) {
         await event(id,s.symbol,s.strategy,s.barClose,c.execution,"blocked",
-          `盘口门槛未通过：${liquidityMessage(book, s.side, c)}`,
-          {signal:s,config:c,book:bookEvidence,portfolio:{ranking,allocation}});
+          `盘口门槛未通过：${liquidityMessage(book, s.side, { ...c, minDepthUsdt: effectiveMinDepthUsdt })}`,
+          {signal:s,config:c,book:bookEvidence,limits:{maxSpreadBps:c.maxSpreadBps,minDepthUsdt:effectiveMinDepthUsdt},portfolio:{ranking,allocation}});
         return;
     }
 	const timingBlock = quantSignalTimingBlock(s, {bid,ask}, Date.now(), deviationLimits);
@@ -1007,6 +1010,9 @@ async function executeQuantCandidates(candidates: QuantSignal[], c: QuantConfig,
     if(candidateMode==='enforce'&&c.execution==='live'&&!(validation&&c.liveCadenceEnabled))throw new Error('普通候选可执行性排序尚未通过主网验收，enforce 仅允许 paper/testnet');
     const assessments:CandidateExecutionAssessment[]=[];
     let metadataReader:{source:string;requestedAt:number;read:(contract:string)=>unknown}|undefined;
+    const rankingPaperDynamicDepth = c.execution === "paper" &&
+      (await getRuntimeString("QUANT_PAPER_DYNAMIC_DEPTH_FLOOR", process.env.QUANT_PAPER_DYNAMIC_DEPTH_FLOOR || "false")).trim().toLowerCase() === "true";
+    const rankingMinDepthUsdt = effectiveQuantMinDepthUsdt(c, rankingPaperDynamicDepth);
     for(const item of anchorRanked) {
       await yieldToEventLoop();
       const signal=item.signal,started=Date.now();
@@ -1025,7 +1031,7 @@ async function executeQuantCandidates(candidates: QuantSignal[], c: QuantConfig,
           info=metadataReader.read(contract);
         }else info=await readBeforeScanDeadline(marketDeadline, () => client.getContractInfo(contract));
         const book=await readEntryLiquidity(depth=>readBeforeScanDeadline(marketDeadline, () => client.getOrderBook(contract,depth)),signal.entry,signal.side,
-          {...quantEntryDeviationLimits(signal,c.execution,source),maxSpreadBps:c.maxSpreadBps,minDepthUsdt:c.minDepthUsdt},
+          {...quantEntryDeviationLimits(signal,c.execution,source),maxSpreadBps:c.maxSpreadBps,minDepthUsdt:rankingMinDepthUsdt},
           Number(info.quantoMultiplier??info.quanto_multiplier));
         const receivedAt=Date.now();
         await assertQuantSignalConfig(signalConfig,db);

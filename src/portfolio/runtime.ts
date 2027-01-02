@@ -62,7 +62,7 @@ function buildRepairPrompt(
 		order_scope:
 			"orderReviews 必须恰好覆盖所有 owner=ai 且 status=resting 的挂单，且至多修改 1 笔。",
 		exit_evidence:
-			"每条 review 的 thesis 必须复制持仓的 exitEvidence，evidenceIds=[evidenceId]；reduce 需满足 weakening/invalidated 或 profitControls.canProfitReduce=true 且附带 reduction；close 需满足 invalidated 或 profitControls.canProfitClose=true；tighten_stop 需附带 profitControls.stopTargets 中列出的 stopTier；add 仅限 stance=normal 且 profitControls.addOption.scales 中包含所选 addScale（整轮最多 1 笔且不可与 reduce/close 同时执行）。",
+			"每条 review 的 thesis 必须复制持仓的 exitEvidence，evidenceIds=[evidenceId]；reduce 需满足 weakening/invalidated 或 profitControls.canProfitReduce/canDecayReduce=true 且附带 reduction；close 需满足 invalidated 或 profitControls.canProfitClose/canFundingClose/canDecayClose=true；tighten_stop 需附带 profitControls.stopTargets 中列出的 stopTier；add 仅限 stance=normal 且 profitControls.addOption.scales 中包含所选 addScale（整轮最多 1 笔且不可与 reduce/close 同时执行）。",
 		entry_blocked:
 			"当前存在阻断条件、活动组合挂单或非 hold 持仓动作（reduce/close/tighten_stop/add），本轮禁止对任何候选输出 action=select，请将 choices 改为 wait/reject 并将 preferred 设为 keep 或 cash。",
 		invalid_wait:
@@ -137,6 +137,21 @@ export async function evaluatePortfolio(
 		await deps.assertCurrent();
 		adjudicate(s, rules, deps.now());
 		const hasManageableHolding = s.holdings.some((h) => h.manageable);
+		const hasActionableHolding = s.holdings.some((h) => {
+			if (!h.manageable) return false;
+			if (h.exitEvidence === "invalidated" || h.exitEvidence === "weakening") return true;
+			const pc = h.profitControls;
+			if (!pc) return false;
+			return Boolean(
+				pc.canProfitReduce ||
+					pc.canProfitClose ||
+					pc.canFundingClose ||
+					pc.canDecayReduce ||
+					pc.canDecayClose ||
+					(pc.stopTargets && pc.stopTargets.length > 0) ||
+					pc.addOption,
+			);
+		});
 		const hasAiRestingOrder = s.orders.some(
 			(o) => o.owner === "ai" && o.status === "resting",
 		);
@@ -161,6 +176,30 @@ export async function evaluatePortfolio(
 					s.blocks.length > 0
 						? "组合存在阻断条件，已跳过无效评估"
 						: "无合格候选，已跳过无效评估",
+			};
+		}
+		// 常规无阻断周期下，若无合格新候选、无活动挂单，且所有可管仓位在硬护栏下仅允许 hold（无任何可合法触发的减仓/平仓/收紧止损/加仓选项），直接跳过冗余模型调用
+		if (
+			s.policy.mode === "execute" &&
+			hasManageableHolding &&
+			!hasActionableHolding &&
+			!hasAiRestingOrder &&
+			!hasEligibleCandidate &&
+			s.blocks.length === 0 &&
+			!s.reviewSignals &&
+			!s.recheck &&
+			!s.cycle.startsWith("alert-") &&
+			!s.cycle.startsWith("funding-")
+		) {
+			await db.execute({
+				sql: "UPDATE ai_portfolio_cycles SET status='reviewed',reason='no_actionable_review',updated=? WHERE id=? AND status='planning'",
+				args: [deps.now(), s.snapshotId],
+			});
+			return {
+				started: false,
+				completed: true,
+				reasonCode: "no_actionable_review",
+				message: "在持仓位状态正常且暂无可触发动作或合格新候选，已跳过冗余 HOLD 评估",
 			};
 		}
 		const prior=await recentWaits(db,s).catch(()=>[]);

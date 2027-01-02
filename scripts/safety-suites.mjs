@@ -88,6 +88,7 @@ export const safetySuites = {
     'okxAccountProtection.test.ts',
     'p0SafetyHardening.test.ts',
     'p1ClosedLoopHardening.test.ts',
+    'p1PortfolioXsecAndPaperDepth.test.ts',
     'p2BacktestAndSqliteHardening.test.ts',
     'talyxInspiredHardening.test.ts',
     'usEquityP0P1Hardening.test.ts',

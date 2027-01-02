@@ -1,5 +1,5 @@
 import { proxyMessages, proxyStopBlock, readProxyStops } from "./equityProxyCooldown";
-import { XSEC_RANKS_PER_SIDE, balancedXsecSize, completeXsec, priceXsec, xsecBatch, matchesXsecBatch, xsecPeerMargin, xsecBalance, xsecEntryBlock, unmatchedXsecOrder, type XsecLeg } from "./xsecExecution";
+import { XSEC_RANKS_PER_SIDE, balancedXsecSize, completeXsec, priceXsec, repriceXsecPassiveRetry, xsecBatch, matchesXsecBatch, xsecPeerMargin, xsecBalance, xsecEntryBlock, unmatchedXsecOrder, type XsecLeg } from "./xsecExecution";
 import {verifiedEquity} from "./tokenizedStockContractUniverse";
 import {alignedProxy,createEquitySupply,fullSample,publishSupply,tradingWindow,type SupplyReport} from "../marketDiscovery/equitySupply";
 import {withConsumer} from "../marketDiscovery/cost";
@@ -2732,10 +2732,84 @@ export async function runUsEquityPortfolioCycle(options: {
 					: proposal.plan.select.strategy
 						? `us_equity_quant_ai:${proposal.plan.select.strategy}`
 						: "us_equity_portfolio_planner";
+			const placeXsecRestingWithPassiveRetry = async (
+				leg: UsEquityCandidateMetric,
+				placeInput: Parameters<typeof placeTokenizedStockRestingOrder>[0],
+				placeOpts: Parameters<typeof placeTokenizedStockRestingOrder>[1],
+			) => {
+				const firstRes = await placeTokenizedStockRestingOrder(placeInput, placeOpts);
+				if (
+					firstRes.success ||
+					placeInput.strategy !== "xsec_momentum" ||
+					!leg.xsecQuote?.valid ||
+					(firstRes.reasonCode !== "post_only_would_cross" && firstRes.reasonCode !== "post_only_rejected")
+				) {
+					return firstRes;
+				}
+				const quoteClient = (options.client as ExecutionClient | undefined) ??
+					(settings.executionMode !== "dry_run" ? createExchangeClientForExecutionMode(settings.executionMode) : undefined);
+				if (!quoteClient) return firstRes;
+				const [bookRaw, infoRaw] = await Promise.all([
+					quoteClient.getOrderBook?.(leg.contract, 5).catch(() => null),
+					quoteClient.getContractInfo?.(leg.contract).catch(() => null),
+				]);
+				const bookObj = bookRaw as any;
+				let bid = Number(bookObj?.bids?.[0]?.p ?? bookObj?.bids?.[0]?.[0]);
+				let ask = Number(bookObj?.asks?.[0]?.p ?? bookObj?.asks?.[0]?.[0]);
+				let price = bid > 0 && ask >= bid ? (bid + ask) / 2 : 0;
+				if (!(bid > 0 && ask > bid)) {
+					const tk = (await quoteClient.getFuturesTicker?.(leg.contract).catch(() => null)) as any;
+					bid = Number(tk?.bid ?? tk?.highestBid ?? tk?.bidPrice);
+					ask = Number(tk?.ask ?? tk?.lowestAsk ?? tk?.askPrice);
+					price = Number(tk?.price ?? tk?.last ?? tk?.markPrice ?? (bid > 0 && ask >= bid ? (bid + ask) / 2 : 0));
+				}
+				const tick = Number((infoRaw as any)?.priceTick ?? (infoRaw as any)?.tickSize ?? (infoRaw as any)?.price_tick ?? (infoRaw as any)?.orderPriceRound);
+				if (!(bid > 0 && ask > bid && price > 0 && tick > 0)) return firstRes;
+				const repriced = repriceXsecPassiveRetry(
+					{
+						price: leg.xsecQuote.signalRefPrice,
+						side: leg.side,
+						stopLoss: leg.xsecQuote.stopLoss,
+						takeProfit: leg.xsecQuote.takeProfit,
+					},
+					{ bid, ask, price },
+					tick,
+					settings.restingMaxDistancePct,
+					1,
+				);
+				if (!repriced) return firstRes;
+				logger.info(
+					{
+						symbol: leg.symbol,
+						side: leg.side,
+						oldLimit: placeInput.limitPrice,
+						newLimit: repriced.suggestedLimitPrice,
+						reasonCode: firstRes.reasonCode,
+					},
+					"美股横截面 GTX 被动拒单，按最新盘口退避 1 tick 重挂一次",
+				);
+				return placeTokenizedStockRestingOrder(
+					{
+						...placeInput,
+						limitPrice: repriced.suggestedLimitPrice,
+						stopLoss: repriced.stopLoss,
+						takeProfit: repriced.takeProfit,
+						invalidationPrice: repriced.stopLoss,
+						market: {
+							...placeInput.market,
+							price,
+							bid,
+							ask,
+						},
+					},
+					placeOpts,
+				);
+			};
 			if (proposal.plan.select.execution === "limit" && proposal.plan.select.limitPrice) {
 				const restingStopLoss = candidate.quantSignal?.limitStopLoss ?? candidate.stopLoss;
 				const restingTakeProfit = candidate.quantSignal?.limitTakeProfit ?? candidate.takeProfit;
-				const res = await placeTokenizedStockRestingOrder(
+				const res = await placeXsecRestingWithPassiveRetry(
+					candidate,
 					{
 						symbol: candidate.symbol,
 						side: candidate.side,
@@ -2832,7 +2906,8 @@ export async function runUsEquityPortfolioCycle(options: {
 						if (!extraLimitPrice) break;
 						const extraStop = extra.quantSignal?.limitStopLoss ?? extra.stopLoss;
 						const extraTp = extra.quantSignal?.limitTakeProfit ?? extra.takeProfit;
-						const extraRes = await placeTokenizedStockRestingOrder(
+						const extraRes = await placeXsecRestingWithPassiveRetry(
+							extra,
 							{
 								symbol: extra.symbol,
 								side: extra.side,

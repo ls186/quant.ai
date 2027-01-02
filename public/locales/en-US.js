@@ -2625,6 +2625,8 @@ window.QuantEnglish = Object.freeze({
     '资金费率严重不利': 'Severe Adverse Funding Rate',
     '资金费率复核': 'Funding Rate Review',
     '资金费率失血退出': 'Funding Bleed Exit',
+    '持仓动量衰退退出': 'Momentum Decay Exit',
+    '持仓正常免调模型': 'Hold Intact (Model Skipped)',
     '费率 {acc}% · {n}次': 'Funding {acc}% · {n}x',
     '当前费率': 'Current Funding',
     '组合复盘与放行漏斗': 'Portfolio funnel & review',
