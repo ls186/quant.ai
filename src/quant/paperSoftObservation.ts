@@ -56,7 +56,17 @@ export async function capturePaperSoftObservation(input:{symbol:string;side:"lon
   const roi=((input.price-input.entry)/input.entry*100*(input.side==="long"?1:-1))*input.leverage;
   const partial=checkPartialProfit(params,roi,input.closedPercent,factors.partial);
   const percentage=partial?partial.closePercent/(100-input.closedPercent)*100:100;
-  return {params,enabled:base.enableCodeLevelProtection===true,...scalars,
+  // Persist only replay-consumed protection fields instead of full UI/strategy prose every 5 s.
+  const compactParams = {
+    enableCodeLevelProtection: params.enableCodeLevelProtection,
+    leverageMin: params.leverageMin,
+    leverageMax: params.leverageMax,
+    stopLoss: params.stopLoss,
+    trailingStop: params.trailingStop,
+    partialTakeProfit: params.partialTakeProfit,
+    monitoringConfig: params.monitoringConfig,
+  };
+  return {params:compactParams,enabled:base.enableCodeLevelProtection===true,...scalars,
     baseStop:getPositionStopLossThreshold("scalp",input.leverage,params.stopLoss).threshold,extremeStop:input.extremeStop,
     factors,trendScore,trailingPriorityStop:trailingStop*priorityFactor+getStopLossPriorityBuffer(params),
     minHoldMs:{stop:getMinHoldMs(params,"stopLoss"),trailing:getMinHoldMs(params,"trailingStop"),partial:getMinHoldMs(params,"partialProfit")},

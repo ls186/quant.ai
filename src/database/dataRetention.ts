@@ -172,12 +172,17 @@ export async function trimGateDiagnostics(db:Pick<Client,'execute'|'batch'>,cap:
   await db.batch([
     {sql:`INSERT INTO scanner_report_gates(id,created_at,gate_id,action,reason_code,symbol,signal_id,metadata_json)
       SELECT id,created_at,gate_id,action,reason_code,symbol,signal_id,
-        CASE WHEN json_valid(metadata_json) THEN json_object(
-          'candidateEvidence',json_object('candidateId',json_extract(metadata_json,'$.candidateEvidence.candidateId'),
-            'source',json_extract(metadata_json,'$.candidateEvidence.source')),
-          'aggregationEvidence',json_extract(metadata_json,'$.aggregationEvidence'),
-          'scoreReachability',coalesce(json_extract(metadata_json,'$.scoreReachability'),
-            json_extract(metadata_json,'$.gateShadow.scoreReachability'))) END
+        CASE
+          WHEN NOT json_valid(metadata_json) THEN NULL
+          WHEN gate_id='aggregation_terminal' THEN json_object(
+            'candidateEvidence',json_object('candidateId',json_extract(metadata_json,'$.candidateEvidence.candidateId'),
+              'source',json_extract(metadata_json,'$.candidateEvidence.source')),
+            'aggregationEvidence',json_extract(metadata_json,'$.aggregationEvidence'))
+          WHEN coalesce(json_extract(metadata_json,'$.scoreReachability'),
+            json_extract(metadata_json,'$.gateShadow.scoreReachability')) IS NOT NULL THEN json_object(
+            'scoreReachability',coalesce(json_extract(metadata_json,'$.scoreReachability'),
+              json_extract(metadata_json,'$.gateShadow.scoreReachability')))
+          ELSE NULL END
       FROM scanner_gate_events WHERE id IN (${selected}) AND stage='aggregator'
         AND julianday(created_at)>=coalesce(julianday(?),0) AND (gate_id='aggregation_terminal'
           OR (action IN ('block','pass','dedup') AND reason_code NOT LIKE 'aggregation_%'))`,

@@ -82,7 +82,8 @@ async function capture(input:DynamicCaptureInput):Promise<DynamicReduceObservati
         strongTrendScore:await getRuntimeNumber("DYNREDUCE_RECOVERY_STRONG_TREND_SCORE",Math.max(0.75,(params.pyramidConfig?.trend_score_threshold??0.6)+0.15)),
         minNetPnlUsdt:await getRuntimeNumber("DYNREDUCE_RECOVERY_EXIT_MIN_NET_PNL_USDT",0.2),
         feeCoverMultiplier:await getRuntimeNumber("DYNREDUCE_RECOVERY_EXIT_FEE_COVER_MULTIPLIER",2)}};
-    return {value,reviewRequired,recoveryReviewRequired,lowReviewRequired,trendCloses:trendCandles.map(c=>String(c.c)),lossCandles,lossParameters};
+    const trendClosesDigest=createHash("sha256").update(JSON.stringify(trendCandles.map(c=>String(c.c)))).digest("hex");
+    return {value,reviewRequired,recoveryReviewRequired,lowReviewRequired,trendClosesDigest,lossCandles,lossParameters};
   });
   if(input.source!==quantSimulationSource()||revision!==riskConfigRevision()||Date.now()-startedAt>5000)
     throw new Error("动态观察期间来源、配置或行情时效变化");

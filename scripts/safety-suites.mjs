@@ -125,6 +125,7 @@ export const safetySuites = {
     'paperAccountHistory.test.ts',
     'paperFundingMonitor.test.ts',
     'paperReplayIsolation.test.ts',
+    'p0SizingAndStorage.test.ts',
     'nativeProtectionRecovery.test.ts',
     'nativeLegScheduler.test.ts',
     'nativeReductionConcurrency.test.ts',

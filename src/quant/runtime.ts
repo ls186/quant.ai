@@ -13,7 +13,7 @@ import { assertExpectedQuantConfigRevision, assertQuantConfigPrecondition, type 
 import { probeExecutionQuote } from '../services/executionQuoteProbe';
 import { captureQuantEntryCompatibility } from "./entryAdmission";
 import { assertRuntimeConfigSnapshot } from "../utils/runtimeConfig";
-import { selectCompatibleLeverage, type LeverageSelectionEvidence } from "./leverageSelection";
+import { clampQuantAllocation, selectCompatibleLeverage, type LeverageSelectionEvidence } from "./leverageSelection";
 import { validationLeverageForStop } from "./exitPolicy";
 import { getEffectiveProtectionParams } from "../services/riskConfigService";
 import { getRiskResolutionEvidence } from "./riskObservation";
@@ -344,6 +344,10 @@ async function execute(s: QuantSignal, c: QuantConfig, id: string, entryAllowed:
     if(readiness){await event(id,s.symbol,s.strategy,s.barClose,c.execution,"blocked",readiness,{signal:s,config:c});return;}
   }
   let leverageSelection: LeverageSelectionEvidence | undefined;
+  // Keep unscaled base caps for subsequent portfolioAllocation calls so signal/health riskScale is applied once.
+  let allocationConfig: QuantConfig = c;
+  let selectedMarginCap = c.marginUsdt;
+  let selectedRiskCap = c.maxTradeLossUsdt;
   const lowering = process.env.QUANT_AUTO_LOWER_LEVERAGE || "false";
   if(!["true","false"].includes(lowering))throw new Error("QUANT_AUTO_LOWER_LEVERAGE 必须为 true 或 false");
   if(lowering === "true") {
@@ -370,10 +374,13 @@ async function execute(s: QuantSignal, c: QuantConfig, id: string, entryAllowed:
     const selected=await selectCompatibleLeverage({signal:s,config:c,entry:quote.executable!,leverage:c.leverage,risk:freezeQuantExitRisk(s),softEnabled:base.enableCodeLevelProtection,resolution},
       instrument,candidate=>portfolioAllocation(s,candidate,quote.executable!),assertSelection);
     assertSelection();leverageSelection=selected.evidence;leverageSelectionRevision=revision;
-    if(!selected.config){await event(id,s.symbol,s.strategy,s.barClose,c.execution,"blocked","没有同时满足兼容、数量与风险预算的杠杆候选",{signal:s,config:c,leverageSelection});return;}
+    if(!selected.config || !selected.allocationConfig){await event(id,s.symbol,s.strategy,s.barClose,c.execution,"blocked","没有同时满足兼容、数量与风险预算的杠杆候选",{signal:s,config:c,leverageSelection});return;}
     c=selected.config;
+    allocationConfig=selected.allocationConfig;
+    selectedMarginCap=Math.min(selectedMarginCap,selected.marginCap);
+    selectedRiskCap=Math.min(selectedRiskCap,selected.riskCap);
   }
-	const allocation=await portfolioAllocation(s,c);
+	const allocation=clampQuantAllocation(await portfolioAllocation(s,allocationConfig),selectedMarginCap,selectedRiskCap,c.leverage);
 	const marginBudget = allocation.margin;
 	if(marginBudget<=1e-8){await event(id,s.symbol,s.strategy,s.barClose,c.execution,"blocked",allocation.reason,{signal:s,config:c,portfolio:{ranking,allocation}});return;}
 	const blocked = await budget({ ...c, marginUsdt: marginBudget }, s);
@@ -428,7 +435,7 @@ async function execute(s: QuantSignal, c: QuantConfig, id: string, entryAllowed:
 				(s.side === "long" ? ask : bid) *
 				(1 + ((s.side === "long" ? 1 : -1) * c.slippageBpsPerSide) / 10000),
 			fundingCoverage=await capturePaperFundingCoverage(db,marketSource),
-      finalAllocation=await portfolioAllocation(s,{...c,marginUsdt:marginBudget},entry);
+      finalAllocation=clampQuantAllocation(await portfolioAllocation(s,allocationConfig,entry),marginBudget,allocation.riskBudget,c.leverage);
 		if(finalAllocation.margin<=1e-8)throw new Error(finalAllocation.reason);
 		const info = instrument;
 		assertQuantLeverage(c.leverage, info);
@@ -527,7 +534,7 @@ async function execute(s: QuantSignal, c: QuantConfig, id: string, entryAllowed:
 		const { openPositionTool } = await import(
 			"../tools/trading/tradeExecution"
 		);
-		const context:NonNullable<ReturnType<typeof quantExecutionContext.getStore>>={signal:s,leverageSelection,signalConfig,allocationConfig:c,
+		const context:NonNullable<ReturnType<typeof quantExecutionContext.getStore>>={signal:s,leverageSelection,signalConfig,allocationConfig,
 			config:{...c,marginUsdt:marginBudget,maxTradeLossUsdt:Math.min(c.maxTradeLossUsdt,allocation.riskBudget)},entryAllowed,environmentId:environment.id,portfolio:{ranking,allocation}};
 		const result: any = await quantExecutionContext.run(
 			context,

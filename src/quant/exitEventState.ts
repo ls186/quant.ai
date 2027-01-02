@@ -16,8 +16,9 @@ export type ExitEventState = {
   dynamic?:DynamicReduceState;
 };
 export type ExitCandidate = { reason: string; percentage: number; ready: boolean; blockedBy?: string };
+export type SoftExitParams = Pick<StrategyParams, "trailingStop" | "partialTakeProfit" | "monitoringConfig"> & Partial<StrategyParams>;
 export type SoftExitObservation = {
-  params: StrategyParams; enabled: boolean; baseStop: number; extremeStop: number;
+  params: SoftExitParams; enabled: boolean; baseStop: number; extremeStop: number;
   factors: { stop: number; trailing: number; partial: number }; trendScore: number;
   minProfitFloor: number; profitAwareFloor: number; trailingPriorityStop: number;
   stopWindowMs?: number;

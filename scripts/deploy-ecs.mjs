@@ -18,6 +18,7 @@ const help = `Usage: node scripts/deploy-ecs.mjs <action> [options]
 Actions:
   status                    Read-only health, disk and rollback list
   logs [--apply]            Preview / clean old operational logs
+  prune [--apply]           Preview / clean expired .deploy releases and pre-* backups
   https [--apply]           Validate and install certificate, reload Nginx
   proxy --apply             Configure trusted proxy + loopback; restart existing BT app
   plan [--skip-build]       Build locally and compare actual remote SHA-256
@@ -35,9 +36,9 @@ Dependency lock must already match server; see docs/ECS_DEPLOYMENT_ZH.md.
 export function parseArgs(argv) {
   if (argv.includes('--help') || argv.length === 0) return { help: true };
   const result = { ...defaults, action: argv[0] };
-  if (!['status', 'logs', 'https', 'proxy', 'plan', 'deploy', 'rollback'].includes(result.action)) throw new Error('Unknown action');
+  if (!['status', 'logs', 'prune', 'https', 'proxy', 'plan', 'deploy', 'rollback'].includes(result.action)) throw new Error('Unknown action');
   const flags = new Set(['apply', 'restart', 'skip-build', 'full']);
-  const values = new Set(['host', 'user', 'port', 'key', 'remote-root', 'domain', 'app-port', 'cert', 'release']);
+  const values = new Set(['host', 'user', 'port', 'key', 'remote-root', 'domain', 'app-port', 'cert', 'release', 'keep-releases', 'keep-pre']);
   for (let index = 1; index < argv.length; index++) {
     const key = argv[index].replace(/^--/, '');
     if (!argv[index].startsWith('--') || (!flags.has(key) && !values.has(key))) throw new Error('Unknown argument: ' + argv[index]);
@@ -51,6 +52,7 @@ export function parseArgs(argv) {
   }
   if (!/^[a-zA-Z0-9.-]+$/.test(result.host) || !/^[a-z_][a-z0-9_-]*$/i.test(result.user)) throw new Error('Invalid SSH target');
   for (const value of [result.port, result.appPort]) if (!/^\d+$/.test(value) || +value < 1 || +value > 65535) throw new Error('Invalid port');
+  for (const value of [result.keepReleases, result.keepPre]) if (value !== undefined && (!/^\d+$/.test(value) || +value < 1 || +value > 100)) throw new Error('Invalid retention count');
   if (!/^\/(?:[a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_-]+$/.test(result.remoteRoot)) throw new Error('Invalid remote root');
   if (['/', '/www', '/www/wwwroot', '/root', '/etc', '/usr'].includes(result.remoteRoot)) throw new Error('Unsafe remote root');
   if (result.action === 'proxy' && result.remoteRoot !== defaults.remoteRoot) throw new Error('proxy requires the existing nof1 BT profile');
@@ -171,6 +173,8 @@ async function main() {
       if (args.apply) extra.push('--apply');
       if (args.restart) extra.push('--restart');
       if (args.release) extra.push('--release', args.release);
+      if (args.keepReleases) extra.push('--keep-releases', args.keepReleases);
+      if (args.keepPre) extra.push('--keep-pre', args.keepPre);
       console.log(JSON.stringify(invoke(args.action, extra), null, 2));
     }
   } finally {

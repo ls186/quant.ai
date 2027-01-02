@@ -158,6 +158,89 @@ def restore_files(root, backup):
             target.unlink()
 
 
+def prune_deploy_backups(root, keep_releases=5, keep_pre=1, apply=True):
+    """Prune expired .deploy/releases and .deploy/pre-* directories safely without touching active rollback chains."""
+    root = safe_root(root)
+    if keep_releases < 1 or keep_pre < 1:
+        raise ValueError("keep_releases and keep_pre must be >= 1")
+    deploy_dir = root / ".deploy"
+    if not deploy_dir.is_dir() or deploy_dir.is_symlink():
+        return {"status": "empty", "removed_releases": [], "removed_pre": [], "kept_releases": [], "kept_pre": []}
+
+    protected_releases = set()
+    active_file = deploy_dir / "current-release"
+    cursor = active_file.read_text().strip() if active_file.is_file() else ""
+    releases_dir = deploy_dir / "releases"
+    while cursor and len(protected_releases) < keep_releases and cursor not in protected_releases:
+        if not re.fullmatch(r"[0-9]{8}T[0-9]{6}-[a-f0-9]{8}", cursor):
+            break
+        protected_releases.add(cursor)
+        meta_path = releases_dir / cursor / "release.json"
+        if not meta_path.is_file() or meta_path.is_symlink():
+            break
+        try:
+            cursor = str(json.loads(meta_path.read_text()).get("previous") or "").strip()
+        except Exception:
+            break
+
+    all_releases = []
+    if releases_dir.is_dir() and not releases_dir.is_symlink():
+        for entry in sorted(releases_dir.iterdir(), key=lambda p: p.name, reverse=True):
+            if entry.is_symlink() or not entry.is_dir():
+                continue
+            if not re.fullmatch(r"[0-9]{8}T[0-9]{6}-[a-f0-9]{8}", entry.name):
+                continue
+            all_releases.append(entry)
+            if len(protected_releases) < keep_releases:
+                protected_releases.add(entry.name)
+
+    pre_entries = [
+        entry for entry in deploy_dir.iterdir()
+        if not entry.is_symlink() and entry.is_dir() and entry.name.startswith("pre-")
+    ]
+    all_pre = sorted(pre_entries, key=lambda p: p.stat().st_mtime, reverse=True)
+    protected_pre = {entry.name for entry in all_pre[:keep_pre]}
+
+    removed_releases = []
+    removed_pre = []
+    freed_bytes = 0
+
+    def dir_size(path):
+        total = 0
+        for p in path.rglob("*"):
+            if p.is_file() and not p.is_symlink():
+                try:
+                    total += p.stat().st_size
+                except OSError:
+                    pass
+        return total
+
+    for entry in all_releases:
+        if entry.name in protected_releases:
+            continue
+        freed_bytes += dir_size(entry)
+        removed_releases.append(entry.name)
+        if apply:
+            shutil.rmtree(str(entry))
+
+    for entry in all_pre:
+        if entry.name in protected_pre:
+            continue
+        freed_bytes += dir_size(entry)
+        removed_pre.append(entry.name)
+        if apply:
+            shutil.rmtree(str(entry))
+
+    return {
+        "status": "pruned" if apply else "preview",
+        "kept_releases": sorted(protected_releases),
+        "kept_pre": sorted(protected_pre),
+        "removed_releases": sorted(removed_releases),
+        "removed_pre": sorted(removed_pre),
+        "freed_bytes": freed_bytes,
+    }
+
+
 def apply_release(root, manifest, stage, restart, healthy):
     root = safe_root(root)
     if not all(name in manifest for name in ("dist/index.js", "dist/forward-report.cjs", "public/index.html")):
@@ -201,7 +284,12 @@ def apply_release(root, manifest, stage, restart, healthy):
         raise RuntimeError("release failed; files rolled back; service recovered={}: {}".format(recovered, error))
     (backup / "success").touch()
     active.write_text(ident)
-    return {"status": "deployed", "release": ident, **plan}
+    prune_result = None
+    try:
+        prune_result = prune_deploy_backups(root, keep_releases=5, keep_pre=1, apply=True)
+    except Exception as error:
+        prune_result = {"status": "skipped", "error": str(error)}
+    return {"status": "deployed", "release": ident, "prune": prune_result, **plan}
 
 
 def rollback_release(root, ident, restart, healthy):
@@ -515,7 +603,7 @@ def extract_payload(archive, stage, manifest):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=["plan", "deploy", "rollback", "https", "proxy", "logs", "status"])
+    parser.add_argument("action", choices=["plan", "deploy", "rollback", "https", "proxy", "logs", "status", "prune"])
     parser.add_argument("--root", default="/www/wwwroot/nof1")
     parser.add_argument("--domain", default="your-domain.example.com")
     parser.add_argument("--port", type=int, default=3100)
@@ -523,12 +611,20 @@ def main():
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--restart", action="store_true")
     parser.add_argument("--release")
+    parser.add_argument("--keep-releases", type=int, default=5)
+    parser.add_argument("--keep-pre", type=int, default=1)
     args = parser.parse_args()
     root = safe_root(Path(args.root))
     work = Path(args.work)
     if args.action == "status":
         result = {"root": str(root), "healthy": health(args.port), "free_bytes": shutil.disk_usage(str(root)).free,
                   "releases": sorted(p.name for p in (root / ".deploy/releases").glob("*") if (p / "success").is_file())}
+    elif args.action == "prune":
+        if args.apply:
+            with deployment_lock(root):
+                result = prune_deploy_backups(root, keep_releases=args.keep_releases, keep_pre=args.keep_pre, apply=True)
+        else:
+            result = prune_deploy_backups(root, keep_releases=args.keep_releases, keep_pre=args.keep_pre, apply=False)
     elif args.action == "logs":
         result = cleanup_logs(args.apply)
     elif args.action in ("https", "proxy"):

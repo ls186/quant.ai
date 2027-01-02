@@ -59,7 +59,7 @@ export function nextSameBasisConfirmation(previous: SameBasisConfirmation | unde
 }
 
 /** Pure monitor math. Callers own clocks, quotes, position identity, persistence and execution. */
-export function checkTrailingStop(params: StrategyParams, peakPnlPercent: number, currentPnlPercent: number, volatilityFactor: number = 1, trendScore: number = 0, minProfitFloor: number = 3): {
+export function checkTrailingStop(params: Pick<StrategyParams, "trailingStop">, peakPnlPercent: number, currentPnlPercent: number, volatilityFactor: number = 1, trendScore: number = 0, minProfitFloor: number = 3): {
   shouldClose: boolean;
   level: string;
   description: string;
@@ -118,7 +118,7 @@ export function checkTrailingStop(params: StrategyParams, peakPnlPercent: number
 }
 
 export function checkPartialProfit(
-  params: StrategyParams,
+  params: Pick<StrategyParams, "partialTakeProfit">,
   currentPnlPercent: number,
   alreadyClosedPercent: number,
   volatilityFactor: number = 1

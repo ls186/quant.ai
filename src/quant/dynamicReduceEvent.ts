@@ -13,7 +13,7 @@ export type DynamicReduceObservation={
   partialStages?:{trigger:number;closePercent:number}[];
   actionCooldownMs?:number;
   evidence?:{source:string;observedAt:number;runtimeDigest:string;reviewMode:"fixed_hold_substitute"|"review_not_required";
-    trendCloses:string[];lossCandles:Array<{period:string;rows:any[]}>;lossParameters:Record<string,number|string>};
+    trendCloses?:string[];trendClosesDigest?:string;lossCandles:Array<{period:string;rows:any[]}>;lossParameters:Record<string,number|string>};
   minHoldMs:number;cooldownMs:number;lossCooldownMs:number;checks:number;lossChecks:number;
   maxAccumulatedPercent:number;minReduce:number;maxReduce:number;baseReducePct:number;
   minNetPnlUsdt:number;minFeeCoverMultiplier:number;
